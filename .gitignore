@@ -1,0 +1,8 @@
+/build/
+/luluctl
+/local-state/
+__pycache__/
+*.sqlite*
+.DS_Store
+*.pyc
+/queue/
