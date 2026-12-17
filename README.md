@@ -27,7 +27,22 @@ Stop with Ctrl+C. An empty terminal is normal until a **new** block arrives. If 
 LuLu 연결 차단  Widget  14:32:05  app=1b6ea2c7b46b133dbdb91305ac18216a
 ```
 
-## Install desktop alerts
+## Homebrew · experimental source install
+
+Choose either Homebrew or the checkout installation below. Do not run both services on the same Mac. This third-party tap builds the tagged source on your machine. It requires the macOS 26+ SDK, Swift and a Homebrew version with Python 3.15 available. There is no prebuilt Cask yet.
+
+```sh
+brew tap jaeiclee/luluctl https://github.com/jaeiclee/luluctl.git
+brew install jaeiclee/luluctl/luluctl
+luluctl doctor
+luluctl notifications enable
+brew services start jaeiclee/luluctl/luluctl
+luluctl events status
+```
+
+Review the [formula](Formula/luluctl.rb) when Homebrew asks about trusting a third-party formula. Stop with `brew services stop jaeiclee/luluctl/luluctl` before uninstalling. The formula definition and source checksum have been checked. A clean Homebrew installation on a second Mac still needs validation.
+
+## Install desktop alerts from a checkout
 
 Run these commands from the checkout in your normal macOS login session. The install target refuses to overwrite existing files. Make sure `~/.local/bin` is on your PATH.
 
