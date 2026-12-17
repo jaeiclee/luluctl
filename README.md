@@ -2,11 +2,18 @@
 
 # luluctl
 
-Find out when [LuLu](https://objective-see.org/products/lulu.html) blocks an outbound connection on macOS. Get a local notification for the first block, group repeats by executable, then inspect the default rules without changing the firewall.
+An app stalls, an update fails or a command keeps retrying. **luluctl** shows which executable [LuLu](https://objective-see.org/products/lulu.html) blocked on macOS and groups repeat attempts into one incident.
 
-**Unofficial · read-only toward LuLu · local by default · GPL-3.0-only**
+**Unofficial · macOS · local by default · GPL-3.0-only**
 
-An app can look stuck when LuLu is in Passive Mode. This tool lets you leave that policy in place and see which executable just lost a connection. It never allows traffic, edits rules or restarts LuLu. Basic monitoring needs no root access, credentials or Python packages. Optionally trigger an on-device review, a tool-free Hermes review, or a private Slack DM with the result. Network integrations are off until you configure them.
+| What you want to know | Where to look |
+| --- | --- |
+| Which app just lost a connection? | Get a desktop alert or watch `luluctl events tail --state ./local-state --names`. |
+| Is it retrying? | Review grouped attempts with `luluctl events recent --names`. |
+| Which rules mention this executable? | Inspect the default rule archive with `luluctl rules list` and `luluctl rules inspect ID --names`. |
+| Can I get a second opinion? | Opt into on-device or Hermes review and receive a summary in a private Slack DM. |
+
+The public release and Homebrew formula read LuLu logs and rules. They leave firewall decisions to you. Interactive Slack approvals and automatic rule recovery are outside this release. Basic monitoring needs no root access, credentials or third-party Python packages. Network integrations are off until configured.
 
 ## Try it first
 
