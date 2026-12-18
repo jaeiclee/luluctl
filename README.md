@@ -48,7 +48,7 @@ With `--names`, the bundle can match a wrapped app’s logged rule to the defaul
 
 ## Homebrew · experimental source install
 
-Choose either Homebrew or the checkout installation below. Do not run both services on the same Mac. This third-party tap builds the tagged source on your machine. Check the formula version before installing. The checkout may have newer changes. It requires the macOS 26+ SDK, Swift and a Homebrew version with Python 3.15 available. There is no prebuilt Cask yet.
+Choose either Homebrew or the checkout installation below. Do not run both services on the same Mac. This repository doubles as the third-party Homebrew tap. Its [formula](Formula/luluctl.rb) downloads the [v0.3.1 source](https://github.com/jaeiclee/luluctl/tree/v0.3.1), verifies its SHA-256 checksum and builds the app on your Mac. It requires the macOS 26+ SDK, Swift and a Homebrew version with Python 3.15 available. There is no prebuilt Cask yet.
 
 ```sh
 brew tap jaeiclee/luluctl https://github.com/jaeiclee/luluctl.git
@@ -57,6 +57,15 @@ luluctl doctor
 luluctl notifications enable
 brew services start jaeiclee/luluctl/luluctl
 luluctl events status
+```
+
+To upgrade an existing Homebrew installation, run the following commands. Restart the service only if you already use it.
+
+```sh
+brew update
+brew upgrade jaeiclee/luluctl/luluctl
+luluctl --version
+brew services restart jaeiclee/luluctl/luluctl
 ```
 
 Review the [formula](Formula/luluctl.rb) when Homebrew asks about trusting a third-party formula. Stop with `brew services stop jaeiclee/luluctl/luluctl` before uninstalling. The formula definition and source checksum have been checked. A clean Homebrew installation on a second Mac still needs validation.
