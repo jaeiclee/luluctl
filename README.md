@@ -34,9 +34,21 @@ Stop with Ctrl+C. An empty terminal is normal until a **new** block arrives. If 
 LuLu 연결 차단  Widget  14:32:05  app=1b6ea2c7b46b133dbdb91305ac18216a
 ```
 
+### Localized app names
+
+Version 0.3.1 preserves spaces, Korean characters and title punctuation in local names. For example, a game whose executable is `2030` can appear as **바람의 섬: 2030**. To use macOS display names for wrapped iOS apps, build the native bundle and run it directly.
+
+```sh
+make bundle
+build/luluctl.app/Contents/MacOS/luluctl events recent --names
+build/luluctl.app/Contents/MacOS/luluctl rules list --names
+```
+
+With `--names`, the bundle can match a wrapped app’s logged rule to the default archive and ask macOS for its localized name. This also applies to desktop alerts. The lookup requires a unique matching rule, one installed app with that identifier and the expected executable. Ambiguous matches and the portable Python CLI keep the filtered filename. Names stay out of Slack summaries, model prompts and the incident database. App identifiers still use the original path.
+
 ## Homebrew · experimental source install
 
-Choose either Homebrew or the checkout installation below. Do not run both services on the same Mac. This third-party tap builds the tagged source on your machine. It requires the macOS 26+ SDK, Swift and a Homebrew version with Python 3.15 available. There is no prebuilt Cask yet.
+Choose either Homebrew or the checkout installation below. Do not run both services on the same Mac. This third-party tap builds the tagged source on your machine. Check the formula version before installing. The checkout may have newer changes. It requires the macOS 26+ SDK, Swift and a Homebrew version with Python 3.15 available. There is no prebuilt Cask yet.
 
 ```sh
 brew tap jaeiclee/luluctl https://github.com/jaeiclee/luluctl.git

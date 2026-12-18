@@ -21,7 +21,7 @@ class Parser(argparse.ArgumentParser):
 
 def options():
     cli = Parser(prog="luluctl", description="Unofficial LuLu CLI • read-only review and local alerts")
-    cli.add_argument("--version", action="version", version="luluctl 0.3.0")
+    cli.add_argument("--version", action="version", version="luluctl 0.3.1")
     cli.epilog = "Installed bundle also supports notifications enable and notifications status."
     commands = cli.add_subparsers(required=True, dest="command")
     commands.add_parser("doctor", aliases=["status"], help="check app, default archive and log access")
@@ -40,7 +40,7 @@ def options():
         cmd = children.add_parser(name)
         if name == "inspect":
             cmd.add_argument("id", help="exact group or app hash")
-        cmd.add_argument("--names", action="store_true", help="show local executable names")
+        cmd.add_argument("--names", action="store_true", help="show local app or executable names")
     events = commands.add_parser("events", help="read blocks and manage local delivery receipts")
     children = events.add_subparsers(required=True, dest="action")
     for name in ("recent", "tail", "status", "next", "ack", "fail"):
@@ -50,7 +50,7 @@ def options():
             cmd.add_argument("--consumer", default="local")
         if name in ("tail", "recent"):
             cmd.add_argument("--fixture-stdin", action="store_true", help="synthetic ndjson only")
-            cmd.add_argument("--names", action="store_true", help="show executable basenames")
+            cmd.add_argument("--names", action="store_true", help="show local app or executable names")
         if name == "recent":
             cmd.add_argument("--seconds", type=int, default=900)
         if name == "tail":
@@ -105,13 +105,20 @@ def doctor():
 
 def rules(args):
     import review
-    groups = review.load()
+    import display
+    binary = display.bundled() if args.names else None
+    index = display.Wrappers(binary) if binary else None
+    groups = review.load(wrappers=index)
     matched = 0
     for group, items in groups.items():
         if args.action == "inspect" and args.id != group and not any(
                 item["app"] == args.id for item in items):
             continue
         matched += 1
+        if index:
+            for item in items:
+                if (name := index.rule_name(item["app"])):
+                    item["name"] = name
         if args.action == "list":
             fields = dict(Counter("disabled" if r["disabled"] else r["action"] for r in items))
             if args.names:
@@ -146,14 +153,24 @@ def tail(args, db, fixture):
         if gap:
             emit(error=True, issue="backfill_truncated")
             gaps = True
+        # Resolve names only for presentation. Ignore overlap scans with nothing to deliver.
+        if args.names and fixture is None and (alerts or (args.notify and db.execute(
+                "SELECT 1 FROM incidents WHERE status='pending' AND due<=? LIMIT 1",
+                (time.time(),)).fetchone())):
+            from display import named_events
+            records = named_events(records)
+            names = {event.app: event.name for event in records}
+        else:
+            names = {}
         for ident, event in alerts.items():
+            name = names.get(event.app, event.name)
             if args.bell and sys.stderr.isatty():
                 print("\a", end="", file=sys.stderr, flush=True)
             if sys.stdout.isatty():
-                print(f"LuLu 연결 차단  {event.name}  {time.strftime('%H:%M:%S', time.localtime(event.at))}"
+                print(f"LuLu 연결 차단  {name}  {time.strftime('%H:%M:%S', time.localtime(event.at))}"
                       f"  app={event.app}", flush=True)
             else:
-                fields = {"name": event.name} if args.names else {}
+                fields = {"name": name} if args.names else {}
                 emit(kind="preview", id=ident, app=event.app, at=event.at, **fields)
         if args.notify:
             import desktop
@@ -174,7 +191,11 @@ def event_command(args):
             raise Problem("invalid_window")
         start = time.time() - args.seconds
         summary = {}
-        for event in events.read(args.seconds, fixture):
+        records = events.read(args.seconds, fixture)
+        if args.names and fixture is None:
+            from display import named_events
+            records = named_events(records)
+        for event in records:
             if event.at < start:
                 continue
             item = summary.setdefault(event.app, dict(first=event.at, total=0))

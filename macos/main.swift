@@ -21,6 +21,26 @@ func post(_ name: String, _ id: String, _ test: Bool, _ stopped: Bool) {
     }
 }
 
+// Resolve only a display label. Do not launch the app or return its location.
+if args == ["_app_name"] {
+    guard let identifier = readLine(), let executable = readLine(),
+          identifier.utf8.count <= 160, executable.utf8.count <= 192,
+          identifier.range(of: "^[a-zA-Z0-9_-]+([.][a-zA-Z0-9_-]+)+$", options: .regularExpression) != nil
+          else { result("", 2) }
+    let urls = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: identifier)
+    guard urls.count == 1, urls[0].isFileURL,
+          let app = Bundle(url: urls[0]), app.bundleIdentifier == identifier,
+          app.infoDictionary?["CFBundleExecutable"] as? String == executable
+          else { result("", 2) }
+    for field in ["CFBundleDisplayName", "CFBundleName"] {
+        if let name = app.object(forInfoDictionaryKey: field) as? String, !name.isEmpty,
+           name.count <= 48, name.rangeOfCharacter(from: .controlCharacters) == nil {
+            result(name.precomposedStringWithCanonicalMapping)
+        }
+    }
+    result("", 2)
+}
+
 if args == ["_review"] {
     if #available(macOS 26.0, *) {
         Task { await classify() }

@@ -36,7 +36,7 @@ def build():
     info = dict(CFBundleName="luluctl", CFBundleDisplayName="luluctl",
                 CFBundleIdentifier=BUNDLE, CFBundleExecutable="luluctl",
                 CFBundlePackageType="APPL", CFBundleIconFile="AppIcon.icns",
-                CFBundleShortVersionString="0.3.0", CFBundleVersion="3",
+                CFBundleShortVersionString="0.3.1", CFBundleVersion="4",
                 LSUIElement=True, CLIInterpreter=sys.executable)
     (root / "Info.plist").write_bytes(plistlib.dumps(info))
     subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", PRODUCT], check=True)

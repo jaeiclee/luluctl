@@ -6,7 +6,7 @@ import re
 import subprocess
 import time
 
-from common import Problem, digest, label
+from common import Problem, digest, label, wrapper_ref
 
 SUBSYSTEM = "com.objective-see.lulu"
 FORMAT = "blocked %{public}@ -> %{public}@ (rule: %{public}@)"
@@ -22,6 +22,23 @@ class Block:
     name: str
     category: str
     target: str
+    wrapper: str | None = None
+
+
+def wrapper_hint(path, detail):
+    if "/Wrapper/" not in path or not path.endswith(".app"):
+        return None
+    rule = re.fullmatch(
+        r"RULE: pid: (?:all|[0-9]+), path: ([^,]+), name: [^,]*, endpoint addr: ([^,]+), "
+        r"endpoint port: ([0-9*]+), action: 0, type: ([0-9]+), disabled: 0, creation: .+", detail)
+    if not rule:
+        return None
+    parent = rule[1].rpartition("/")[0]
+    def canonical(value):
+        return value.removeprefix("/private") if value.startswith("/private/var/") else value
+    if canonical(parent) == canonical(path):
+        return wrapper_ref(rule[1], rule[2], rule[3], int(rule[4]))
+    return None
 
 
 def snapshot(seconds):
@@ -101,7 +118,7 @@ def parse(raw, end):
         # Only a heuristic. Never export a hostname, port or the input string.
         telemetry = re.search(r"(?i)(?:^|[.-])(telemetry|metrics|analytics|crashlytics)(?:[.:-]|$)", match[2])
         target = "telemetry" if telemetry else "other"
-        found[key] = Block(at, app, key, label(path), category, target)
+        found[key] = Block(at, app, key, label(path), category, target, wrapper_hint(path, match[3]))
     raise Problem("missing_footer")
 
 
