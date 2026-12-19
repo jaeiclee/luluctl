@@ -20,27 +20,70 @@ class Parser(argparse.ArgumentParser):
 
 
 def options():
-    cli = Parser(prog="luluctl", description="Unofficial LuLu CLI • read-only review and local alerts")
-    cli.add_argument("--version", action="version", version="luluctl 0.3.1")
+    cli = Parser(prog="luluctl", description="Identify blocked apps, explain likely impact and review exact connections on macOS")
+    cli.add_argument("--version", action="version", version="luluctl 0.15.0")
     cli.epilog = "Installed bundle also supports notifications enable and notifications status."
     commands = cli.add_subparsers(required=True, dest="command")
     commands.add_parser("doctor", aliases=["status"], help="check app, default archive and log access")
+    services=commands.add_parser("services",help="manage verified first-contact service grants on macOS")
+    import homelab,preferences
+    homelab.register(services)
+    preferences.register(commands)
+    packages=commands.add_parser("brew",help="verify and follow approved Homebrew/core path upgrades")
+    packages.add_argument("action",choices=["status","check","enable","off"])
+    monitor = commands.add_parser("monitor", help="installed desktop supervisor")
+    mode = monitor.add_mutually_exclusive_group()
+    mode.add_argument("--history", action="store_true", help="show local monitor transitions without starting it")
+    mode.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    check = commands.add_parser("check",help="look up recent LuLu blocks and current rules by app name")
+    check.add_argument("app")
+    check.add_argument("--hours",type=int,default=24)
+    check.add_argument("--json",action="store_true")
+    import decision
+    model = commands.add_parser("model",help="choose the app's notification decision model")
+    model_cmd = model.add_subparsers(required=True,dest="action")
+    for action in ("status","off","test","monitor-test","request-access","disable-byok"):
+        model_cmd.add_parser(action)
+    setup = model_cmd.add_parser("configure")
+    import byok
+    model_cmd.add_parser("confirm-openai-byok").add_argument("--model",default=byok.MODEL)
+    target=setup.add_mutually_exclusive_group(required=True)
+    target.add_argument("--host",help="loopback or private IPv4 address")
+    target.add_argument("--endpoint",help="private model base URL including /v1")
+    target.add_argument("--profile",help="existing Hermes custom provider name")
+    setup.add_argument("--port",type=int)
+    setup.add_argument("--model",default="auto",help="exact model ID from the server inventory, or auto")
+    repair = commands.add_parser("repair", help="manage existing-allow recovery on macOS")
+    repair.add_argument("action", choices=("check", "status", "arm", "off"))
     review_cmd = commands.add_parser("review", help="optional AI review of new desktop incidents")
     review_sub = review_cmd.add_subparsers(required=True, dest="action")
     config = review_sub.add_parser("configure", help="replace enabled routes, omit all flags to disable")
     config.add_argument("--apple", action="store_true")
     config.add_argument("--hermes", action="store_true")
     config.add_argument("--slack-dm", metavar="D…", help="opt in to sending assessments to one Hermes Slack DM")
+    config.add_argument("--owner-details", action="store_true", help="include app and public service details in owner DM")
+    review_sub.add_parser("button-test",help="send one synthetic button card to the configured owner DM")
     review_sub.add_parser("list")
+    review_sub.add_parser("remembered", help="list saved notification decisions")
+    review_sub.add_parser("forget", help="ask again on a new block").add_argument("id")
+    show = review_sub.add_parser("show", help="check one incident locally")
+    show.add_argument("id")
+    show.add_argument("--names", action="store_true")
+    decide = review_sub.add_parser("decide", help="answer one pending question without granting access")
+    decide.add_argument("id")
+    decide.add_argument("answer", choices=("keep", "investigate", "dismiss"))
     check = review_sub.add_parser("test")
     check.add_argument("--send-test", action="store_true", help="send one synthetic review to configured DM")
     rules = commands.add_parser("rules", help="read default archive only")
     children = rules.add_subparsers(required=True, dest="action")
+    audit = children.add_parser("audit",help="review active permit scope and overlaps without changing rules")
+    audit.add_argument("--app",help="filter by exact app or executable name")
+    audit.add_argument("--json",action="store_true")
     for name in ("list", "inspect"):
         cmd = children.add_parser(name)
         if name == "inspect":
             cmd.add_argument("id", help="exact group or app hash")
-        cmd.add_argument("--names", action="store_true", help="show local app or executable names")
+        cmd.add_argument("--names", action="store_true", help="show local executable names")
     events = commands.add_parser("events", help="read blocks and manage local delivery receipts")
     children = events.add_subparsers(required=True, dest="action")
     for name in ("recent", "tail", "status", "next", "ack", "fail"):
@@ -50,7 +93,7 @@ def options():
             cmd.add_argument("--consumer", default="local")
         if name in ("tail", "recent"):
             cmd.add_argument("--fixture-stdin", action="store_true", help="synthetic ndjson only")
-            cmd.add_argument("--names", action="store_true", help="show local app or executable names")
+            cmd.add_argument("--names", action="store_true", help="show executable basenames")
         if name == "recent":
             cmd.add_argument("--seconds", type=int, default=900)
         if name == "tail":
@@ -61,7 +104,7 @@ def options():
             cmd.add_argument("id")
             cmd.add_argument("attempt", type=int)
     args = cli.parse_args()
-    if getattr(args, "action", None) == "status" and not args.state:
+    if args.command == "events" and args.action == "status" and not args.state:
         args.state = Path.home() / "Library/Application Support/luluctl"
         args.consumer = "desktop"
     if hasattr(args, "consumer") and not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args.consumer):
@@ -104,21 +147,17 @@ def doctor():
 
 
 def rules(args):
+    if args.action=="audit":
+        import permits
+        return permits.audit(args)
     import review
-    import display
-    binary = display.bundled() if args.names else None
-    index = display.Wrappers(binary) if binary else None
-    groups = review.load(wrappers=index)
+    groups = review.load()
     matched = 0
     for group, items in groups.items():
         if args.action == "inspect" and args.id != group and not any(
                 item["app"] == args.id for item in items):
             continue
         matched += 1
-        if index:
-            for item in items:
-                if (name := index.rule_name(item["app"])):
-                    item["name"] = name
         if args.action == "list":
             fields = dict(Counter("disabled" if r["disabled"] else r["action"] for r in items))
             if args.names:
@@ -143,34 +182,55 @@ def tail(args, db, fixture):
         enqueue = triage.enqueue
     cycles = 1 if fixture is not None else args.cycles
     gaps = False
+    wake = getattr(args, "wake", None)
+    health = getattr(args, "health", None)
     while True:
-        if enqueue and not args.worker.is_alive():
+        if health:
+            health.phase = "workers"
+        if enqueue and not all(worker.is_alive() for worker in args.worker):
             raise Problem("review_worker_stopped")
         start = time.time()
+        if health:
+            health.phase = "cursor"
         floor, _ = spool.window(db, start)
+        if health:
+            health.phase = "read"
         records = events.read(min(125, math.ceil(start - floor) + 5), fixture)
-        alerts, gap = spool.ingest(db, records, start, time.time(), enqueue)
+        if health:
+            health.phase = "review"
+        group = None
+        if enqueue:
+            import routing
+            routing.expire(db)
+            policy=triage.settings()
+            if policy["hermes"] or policy.get("decision"):
+                # Overlap is durable. Avoid rechecking signatures for already consumed rows.
+                records = [r for r in records if not db.execute(
+                    "SELECT 1 FROM seen WHERE key=?", (r.key,)).fetchone()]
+                records = routing.confirm_manual(records)
+                group = routing.group
+        if health:
+            health.phase = "commit"
+        alerts, gap = spool.ingest(db, records, start, time.time(), enqueue, group)
+        if health:
+            if gap:
+                health.record("backfill_truncated")
+            health.success()
+            health.phase = "delivery"
+        if enqueue and alerts:
+            triage.review_ready.set()
+            triage.delivery_ready.set()
         if gap:
             emit(error=True, issue="backfill_truncated")
             gaps = True
-        # Resolve names only for presentation. Ignore overlap scans with nothing to deliver.
-        if args.names and fixture is None and (alerts or (args.notify and db.execute(
-                "SELECT 1 FROM incidents WHERE status='pending' AND due<=? LIMIT 1",
-                (time.time(),)).fetchone())):
-            from display import named_events
-            records = named_events(records)
-            names = {event.app: event.name for event in records}
-        else:
-            names = {}
         for ident, event in alerts.items():
-            name = names.get(event.app, event.name)
             if args.bell and sys.stderr.isatty():
                 print("\a", end="", file=sys.stderr, flush=True)
             if sys.stdout.isatty():
-                print(f"LuLu 연결 차단  {name}  {time.strftime('%H:%M:%S', time.localtime(event.at))}"
+                print(f"LuLu 연결 차단  {event.name}  {time.strftime('%H:%M:%S', time.localtime(event.at))}"
                       f"  app={event.app}", flush=True)
             else:
-                fields = {"name": name} if args.names else {}
+                fields = {"name": event.name} if args.names else {}
                 emit(kind="preview", id=ident, app=event.app, at=event.at, **fields)
         if args.notify:
             import desktop
@@ -179,7 +239,11 @@ def tail(args, db, fixture):
             cycles -= 1
             if not cycles:
                 return int(gaps)
-        time.sleep(2)
+        if wake is None:
+            time.sleep(2)
+        else:
+            wake.wait(2)
+            wake.clear()
 
 
 def event_command(args):
@@ -191,11 +255,7 @@ def event_command(args):
             raise Problem("invalid_window")
         start = time.time() - args.seconds
         summary = {}
-        records = events.read(args.seconds, fixture)
-        if args.names and fixture is None:
-            from display import named_events
-            records = named_events(records)
-        for event in records:
+        for event in events.read(args.seconds, fixture):
             if event.at < start:
                 continue
             item = summary.setdefault(event.app, dict(first=event.at, total=0))
@@ -219,19 +279,38 @@ def event_command(args):
             import triage
             if Path(args.state) == triage.STATE:
                 args.worker = triage.start(db)
-            for delay in (2, 5, None):
-                try:
-                    return tail(args, db, fixture)
-                except Problem as exc:
-                    if delay is None or str(exc) not in {"log_timeout", "log_denied_or_failed",
-                                                        "missing_snapshot", "missing_footer"}:
-                        desktop.submit(desktop.STOPPED, "Run luluctl doctor to check log access.")
-                        raise
-                    emit(error=True, issue=str(exc), retry_after=delay)
-                    time.sleep(delay)
+                if getattr(args, "supervisor", False):
+                    import recovery
+                    args.worker.append(recovery.start(db))
+                    import brew_apply
+                    args.worker.append(brew_apply.start(db))
+                    import buttons
+                    import threading
+                    retries=threading.Thread(target=buttons.retry_worker,daemon=True)
+                    retries.start()
+                    args.worker.append(retries)
+                    args.wake = events.wakeup()
+            import monitor
+            def fallback():
+                # A failed log read must not strand an already committed DM fallback.
+                if enqueue_enabled:
+                    import routing
+                    routing.expire(db)
+                desktop.drain(db, [], False)
+            enqueue_enabled = bool(getattr(args, "worker", None))
+            if not hasattr(args, "health"):
+                args.health = monitor.Health(None)
+            return args.health.run(lambda: tail(args, db, fixture), fallback)
         now = time.time()
         if args.action == "status":
             report = spool.status(db, now)
+            if args.consumer == "desktop" and Path(args.state) == Path.home()/"Library/Application Support/luluctl":
+                import monitor
+                report["monitor"] = monitor.status(Path(args.state))
+                if report["monitor"]["history_issue"]:
+                    report["issues"].append(report["monitor"]["history_issue"])
+                if report["monitor"]["stopped"]:
+                    report["issues"].append("restart_limit")
             emit(kind="delivery_status", **report)
             return int(bool(report["issues"]))
         if args.action == "next":
@@ -248,11 +327,52 @@ def event_command(args):
 def main():
     os.umask(0o077)
     try:
+        if len(sys.argv)==2 and sys.argv[1] in ("_blocks","_button","_refresh","_recheck"):
+            import buttons
+            return buttons.handle(sys.argv[1])
         if len(sys.argv) == 3 and sys.argv[1] == "_hermes":
             import hermes_review
             return hermes_review.main()
+        if sys.argv[1:]==["_model"]:
+            import decision
+            return decision.helper()
         args = options()
-        if args.command == "review":
+        if args.command=="check":
+            import check
+            return check.command(args)
+        if args.command=="model":
+            import decision
+            return decision.command(args)
+        if args.command=="config":
+            import preferences
+            return preferences.command(args)
+        if args.command=="services":
+            if args.action in ("discover","add","remove","list"):
+                import homelab
+                return homelab.manage(args)
+            import services
+            return services.command(args.action)
+        if args.command=="brew":
+            import brew
+            return brew.command(args.action)
+        if args.command == "repair":
+            import recovery
+            return recovery.command(args.action)
+        if args.command == "monitor":
+            import monitor
+            state = Path.home() / "Library/Application Support/luluctl"
+            if args.history:
+                return monitor.show_history(state)
+            import recovery
+            recovery.installed()
+            health = monitor.Health(state if args.managed else None)
+            try:
+                return event_command(argparse.Namespace(command="events", action="tail", state=state, cycles=None,
+                                    notify=True, health=health, names=True, consumer="desktop", bell=False, supervisor=True))
+            except Exception as exc:
+                health.failed(exc)
+                raise
+        if getattr(args, "command", None) == "review":
             import triage
             return triage.command(args)
         if args.command in ("doctor", "status"):

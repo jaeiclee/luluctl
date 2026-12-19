@@ -88,7 +88,7 @@ def expire(db, now):
                   WHERE status='pending' AND attempt>=? AND due<=?""", (ATTEMPTS, now))
 
 
-def ingest(db, records, started, now, enqueue=None):
+def ingest(db, records, started, now, enqueue=None, group=None):
     alerts = {}
     with transaction(db):
         floor, gap = window(db, started)
@@ -105,7 +105,7 @@ def ingest(db, records, started, now, enqueue=None):
             if not db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)",
                               (event.key, event.at)).rowcount:
                 continue
-            current = db.execute("""SELECT id FROM incidents
+            current = group(db, event) if group else db.execute("""SELECT id FROM incidents
                 WHERE app=? AND last>=? AND first<=? ORDER BY last DESC LIMIT 1""",
                 (event.app, event.at - QUIET, event.at + QUIET)).fetchone()
             if current:

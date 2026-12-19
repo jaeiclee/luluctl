@@ -11,6 +11,7 @@ sys.path.insert(0, CLI)
 import events
 import spool
 import triage
+import routing
 sys.path.pop(0)
 
 
@@ -24,6 +25,7 @@ class Review(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(triage, "settings", return_value=cfg):
             with spool.connect(folder, "desktop", "unified-log") as db:
                 db.execute(triage.SCHEMA)
+                routing.install(db)
                 now = time.time()
                 row = block()
                 row["eventMessage"] = row["eventMessage"].replace("hidden.invalid", "metrics.invalid")
@@ -33,16 +35,19 @@ class Review(unittest.TestCase):
             with spool.connect(folder, "desktop") as db, patch.object(triage, "inspect_rules", return_value=(1, 2)), \
                     patch.object(triage, "evaluate", side_effect=["keep", "failed", "verify"]) as model, \
                     patch.object(triage, "send", return_value="sent") as dm, \
-                    patch.object(desktop, "submit", return_value="native"):
+                    patch.object(desktop, "submit", return_value="native") as banner:
                 triage.process(db, cfg, triage.take(db, cfg))
                 dm.assert_not_called()
                 db.execute("UPDATE reviews SET due=0")
                 triage.process(db, cfg, triage.take(db, cfg))
                 self.assertIsNone(triage.take(db, cfg))
+                self.assertTrue(triage.dispatch(db,cfg))
+                self.assertFalse(triage.dispatch(db,cfg))
+                banner.assert_not_called()
                 dm.assert_called_once()
                 self.assertEqual([c.args[0] for c in model.call_args_list], ["apple", "hermes", "hermes"])
                 for c in model.call_args_list:
-                    self.assertEqual(c.args[1], "class=application target=telemetry allows=1 blocks=2")
+                    self.assertEqual(c.args[1], "class=application target=unverified allows=1 blocks=2")
                 message = dm.call_args.args[1]
                 for private in ("Widget", "metrics.invalid", "/Users", "PRIVATE", "443"):
                     self.assertNotIn(private, message.replace(message.split("#")[1][:8], ""))
@@ -64,6 +69,7 @@ class Review(unittest.TestCase):
     def test_opt_in_and_no_stale_delivery(self):
         with tempfile.TemporaryDirectory() as folder, spool.connect(folder, "desktop", "unified-log") as db:
             db.execute(triage.SCHEMA)
+            routing.install(db)
             now = time.time()
             for i, enabled in enumerate((False, True)):
                 cfg = triage.policy(enabled, False, None)

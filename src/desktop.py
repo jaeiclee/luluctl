@@ -43,6 +43,9 @@ def drain(db, records, names):
         if not item:
             return
         name = lookup.get(item["app"], "App " + item["app"][:8])
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='routing'").fetchone():
+            if db.execute("SELECT 1 FROM routing WHERE id=? AND state='question'", (item["id"],)).fetchone():
+                name = f"#{item['id'][:8]} {name[:18]} · DM 미확인. 장애 시 Hermes에 luluctl {item['id'][:8]} 점검"
         channel = submit(item["id"], name)
         try:
             status = spool.settle(db, item["id"], item["attempt"], bool(channel),

@@ -4,12 +4,12 @@ export CLANG_MODULE_CACHE_PATH := $(CURDIR)/build/cache
 all: luluctl
 
 luluctl: $(wildcard src/*.py)
-	$(PYTHON) -m zipapp src -p '/usr/bin/env python3' -o $@
+	$(PYTHON) -c 'import zipapp; zipapp.create_archive("src", "$@", interpreter="/usr/bin/env python3", filter=lambda path: path.suffix == ".py")'
 
 test: luluctl
 	$(PYTHON) -B -m unittest discover -s tests -v
 
-build/launcher: macos/main.swift macos/Review.swift
+build/launcher: macos/main.swift macos/Review.swift macos/Monitor.swift
 	mkdir -p build
 	swiftc $^ -o $@
 

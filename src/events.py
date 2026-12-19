@@ -1,12 +1,13 @@
 """Read one complete, bounded Unified Log snapshot. No state or rules access."""
 from dataclasses import dataclass
 from datetime import datetime
+import ipaddress
 import json
 import re
 import subprocess
 import time
 
-from common import Problem, digest, label, wrapper_ref
+from common import Problem, digest, label
 
 SUBSYSTEM = "com.objective-see.lulu"
 FORMAT = "blocked %{public}@ -> %{public}@ (rule: %{public}@)"
@@ -22,23 +23,100 @@ class Block:
     name: str
     category: str
     target: str
-    wrapper: str | None = None
+    rule_ref: str | None
+    scope: str
+    alias_ref: str | None = None
+    manual: bool = False
+    # Only a routing hint. The coordinator always reads its own evidence.
+    recovery_peer: str | None = None
+    legacy_scope: str | None = None
+    signal: str = "unknown"
 
 
-def wrapper_hint(path, detail):
-    if "/Wrapper/" not in path or not path.endswith(".app"):
-        return None
-    rule = re.fullmatch(
-        r"RULE: pid: (?:all|[0-9]+), path: ([^,]+), name: [^,]*, endpoint addr: ([^,]+), "
-        r"endpoint port: ([0-9*]+), action: 0, type: ([0-9]+), disabled: 0, creation: .+", detail)
-    if not rule:
-        return None
-    parent = rule[1].rpartition("/")[0]
-    def canonical(value):
-        return value.removeprefix("/private") if value.startswith("/private/var/") else value
-    if canonical(parent) == canonical(path):
-        return wrapper_ref(rule[1], rule[2], rule[3], int(rule[4]))
-    return None
+# LuLu can report a numeric peer while its matched rule names the DNS service.
+RULE = re.compile(r"RULE: pid: (?:all|[0-9]+), path: ([^,]+), name: [^,]*, endpoint addr: ([^,]+), "
+                  r"endpoint port: ([0-9*]+), action: 0, type: ([0-9]+), disabled: 0, "
+                  r"creation: [^,]+, expiration: .+")
+CAUTION = re.compile(r"(?:^|[.-])(?:telemetry|metrics|analytics|crashlytics)(?:[.:-]|$)"
+                         r"|(?:^|[.])sentry[.]io(?::[0-9]+)?$", re.I)
+
+
+def rule_ref(path, host, port):
+    return digest(json.dumps([path, host, port]))
+
+
+def consistent(peer, host, port):
+    address, sep, service = peer.rpartition(":")
+    if not sep or not address or service != port or not re.fullmatch("[1-9][0-9]{0,4}", port):
+        return False
+    if int(port) > 65535 or not re.fullmatch("[a-zA-Z0-9.:_-]+", host):
+        return False
+    if address.lower() == host.lower():
+        return True
+    # A numeric peer can have matched a DNS rule. Two different literal
+    # addresses or two different names are not sufficient evidence.
+    try:
+        ipaddress.ip_address(address.removeprefix("[").removesuffix("]"))
+    except ValueError:
+        return False
+    return bool(re.fullmatch(r"(?:[a-zA-Z0-9_-]+[.])+[a-zA-Z]{2,63}", host))
+
+
+def classify(path, peer, detail):
+    rule = RULE.fullmatch(detail)
+    scope = digest(json.dumps([path, peer, detail]))
+    # Keep is about this exact rule. A rotating numeric peer is incidental
+    # only when the log explicitly names a consistent, permanent DNS rule.
+    if (rule and rule[4] in ("3", "4") and detail.startswith("RULE: pid: all, ")
+            and detail.endswith(", expiration: never") and consistent(peer, rule[2], rule[3])
+            and re.fullmatch(r"(?:[a-zA-Z0-9-]+[.])+[a-zA-Z]{2,63}", rule[2])):
+        scope = digest(json.dumps([path, rule[2] + ":" + rule[3], detail]))
+    ref = alias = None
+    if rule and rule[4] == "3" and detail.startswith("RULE: pid: all, ") and (
+            detail.endswith(", expiration: never") and consistent(peer, rule[2], rule[3])):
+        if rule[1] == path:
+            ref = rule_ref(path, rule[2], rule[3])
+        elif re.fullmatch(r"[a-zA-Z0-9_-]+(?:[.][a-zA-Z0-9_-]+)+", rule[1]):
+            alias = rule_ref(rule[1], rule[2], rule[3])
+        elif ("/Wrapper/" in path and path.endswith(".app") and "/Wrapper/" in rule[1]
+              and rule[1].split("/Wrapper/")[-1] == path.split("/Wrapper/")[-1] + "/" + path.rsplit("/", 1)[-1][:-4]):
+            # iOS wrappers move between temporary containers. Only an exact
+            # manual rule path, endpoint and port in the live archive count.
+            ref = rule_ref(rule[1], rule[2], rule[3])
+    # Keywords can veto recovery, but cannot establish the purpose of traffic.
+    uncertain = (CAUTION.search(peer) or (rule and CAUTION.search(rule[2]))
+                 or (detail != "(null)" and (not rule or rule[1] != path or rule[4] != "4")))
+    return "unverified" if uncertain else "other", ref, scope, alias
+
+
+def service_signal(path, peer, detail):
+    rule = RULE.fullmatch(detail)
+    addr, _, port = peer.rpartition(":")
+    if rule and consistent(peer,rule[2],rule[3]):
+        addr = rule[2]
+        if (rule[1]==path and rule[4]=="4" and detail.startswith("RULE: pid: all, ")
+                and detail.endswith(", expiration: never") and port=="443"
+                and (addr in ("firebaselogging-pa.googleapis.com","app-measurement.com")
+                     or re.fullmatch(r"o[0-9]+[.]ingest(?:[.][a-z]{2})?[.]sentry[.]io",addr))):
+            return "diagnostic"
+    if rule and consistent(peer,rule[2],rule[3]) and port=="443" and addr in (
+            "firebaselogging-pa.googleapis.com","app-measurement.com","firebase-settings.crashlytics.com",
+            "sentry-relay.rbxinfra.com"):
+        return "reporting"
+    if CAUTION.search(addr) or re.search(r"(?i)(?:^|[.-])(?:metrics|sentry|tracking|telemetry|analytics|logs|tracing)(?:[.-]|$)",addr):
+        return "suspected"
+    if port in ("53","853","5353"):
+        return "dns"
+    try:
+        ipaddress.ip_address(addr.strip("[]"))
+        return "numeric" if detail=="(null)" else "unknown"
+    except ValueError:
+        if (not CAUTION.search(addr) and re.search(
+                r"^(?:api[s]?|auth|login|accounts|create|setup|update[s]?|registry|download|assets|raw|clientsettingscdn|prod[.]docsiteassets)[.]",addr)):
+            return "functional"
+        if addr in ("github.com","pypi.org","chatgpt.com"):
+            return "functional"
+        return "unknown"
 
 
 def snapshot(seconds):
@@ -116,12 +194,49 @@ def parse(raw, end):
         elif ".app/Contents/" in path:
             category = "application"
         # Only a heuristic. Never export a hostname, port or the input string.
-        telemetry = re.search(r"(?i)(?:^|[.-])(telemetry|metrics|analytics|crashlytics)(?:[.:-]|$)", match[2])
-        target = "telemetry" if telemetry else "other"
-        found[key] = Block(at, app, key, label(path), category, target, wrapper_hint(path, match[3]))
+        found[key] = Block(at, app, key, label(path), category, *classify(path, match[2], match[3]),
+                           recovery_peer=digest(match[2].lower()),
+                           legacy_scope=digest(json.dumps([path, match[2], match[3]])),
+                           signal=service_signal(path,match[2],match[3]))
     raise Problem("missing_footer")
 
 
 def read(seconds, fixture=None):
     raw = snapshot(seconds) if fixture is None else fixture.read(LIMIT + 1)
     return parse(raw, time.time())
+
+
+def wakeup():
+    """Wake the existing snapshot reader. Stream data never advances the cursor."""
+    import threading
+    from common import emit
+    signal = threading.Event()
+
+    def listen():
+        for delay in (1, 3, None):
+            try:
+                cmd = ["/usr/bin/log","stream","--style","ndjson","--predicate",
+                       f'subsystem == "{SUBSYSTEM}" AND eventMessage BEGINSWITH "blocked "']
+                with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, env={"LC_ALL":"C"}) as proc:
+                    try:
+                        for line in proc.stdout:
+                            if line.startswith(b"Filtering the log data"):
+                                continue
+                            item = json.loads(line)
+                            if (item.get("subsystem")!=SUBSYSTEM or item.get("formatString")!=FORMAT
+                                    or not MESSAGE.fullmatch(item.get("eventMessage",""))):
+                                raise Problem("unexpected_stream")
+                            signal.set()
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+            except (OSError, ValueError, Problem, AttributeError, TypeError):
+                pass
+            emit(error=True, issue="stream_unavailable_using_snapshots", retry_after=delay)
+            if delay is None:
+                return
+            time.sleep(delay)
+
+    threading.Thread(target=listen, daemon=True).start()
+    return signal
