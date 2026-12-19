@@ -34,7 +34,6 @@ class Home(unittest.TestCase):
         return t.add(host,port=port)
 
     def test_local_service_lifecycle(self):
-        if not studio.WRITER.exists(): self.skipTest("requires pinned writer")
         t=self.t
         ident=self.incident()
         self.assertEqual(t.state(ident),"service_pending")

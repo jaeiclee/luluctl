@@ -2,16 +2,86 @@
 
 # luluctl
 
-This preview is separate from the tagged Homebrew release. Start with [a local test](#try-it-first) or [configure your Mac](#configure-your-mac).
+Find out which app [LuLu](https://objective-see.org/products/lulu.html) blocked, inspect the first connection and decide what happens next from a terminal. The local monitor groups repeats and keeps an incident history. An agent, a decision model and Slack are independent options.
 
-When an app stops responding, luluctl checks whether [LuLu](https://objective-see.org/products/lulu.html) blocked a connection. The owner’s Slack card identifies the app and helper, groups repeated attempts and explains which feature may be affected. An eligible connection can be approved directly in that card.
+**Unofficial · Preview 0.16.0 · GPL-3.0-only · rule changes off by default**
 
-**Unofficial · Preview 0.15.0 · recovery off by default · GPL-3.0-only**
+Use the `feature/verified-services` checkout for this preview. The [tagged Homebrew release](#homebrew--experimental-source-install) remains at 0.3.1 and provides read-only monitoring. The writer is experimental. Its fixture tests do not establish live firewall enforcement. Use a disposable test Mac before rolling out unattended changes.
 
-| Edition | What you can do |
-| --- | --- |
-| Public release and Homebrew formula | Get local alerts, inspect rules, request AI review and receive optional Slack summaries. Firewall access is read-only. |
-| Supervised installation | Review app and service context, keep or dismiss a block, approve one verified connection and see the result in the original DM. An armed supervisor can restore prior permissions and optionally authorize verified services for unfamiliar apps. |
+## Local setup
+
+Use macOS 26+, the current Command Line Tools, Python 3.11+ and a separate LuLu installation. Put `~/.local/bin` on PATH. The optional Slack SDK must be installed in the build interpreter **before installation**. See [Slack setup](#optional-slack-delivery).
+
+```sh
+git clone --branch feature/verified-services https://github.com/jaeiclee/luluctl.git
+cd luluctl
+make test
+make install
+luluctl setup
+luluctl doctor
+luluctl notifications enable
+make start
+luluctl events status
+luluctl review list
+```
+
+`setup` checks the bundle, writer match, selected route and missing optional dependencies without contacting any service. `make start` creates one login job. For a foreground session run `luluctl monitor` instead. Keep only one monitor active. Standard monitoring never grants administrator access.
+
+### Enable rule changes separately
+
+Only LuLu **4.6.0**, its default profile, passive mode set to block and save rules, no block mode, profiles or block list. The CLI checks these settings and never changes them. The LuLu GUI and signed extension must be running. A normal prompt-mode or differently configured installation can still use monitoring.
+
+1. Read [the writer](src/rule_writer.py) and [provisioning code](src/permissions.py). Decide whether to trust this entire login account with the operations described below.
+2. Run the following as your login user. Type `INSTALL` only if you accept the grant. macOS sudo authenticates the installation.
+3. Check for a fresh incident after arming. Existing incidents cannot become new grants.
+
+```sh
+luluctl permissions install
+luluctl permissions status
+luluctl repair check
+luluctl repair arm
+luluctl repair status
+```
+
+**Account-level trust.** The installer copies one standalone script to `/private/var/db/luluctl/writer`. It installs a validated, UID-specific `/private/etc/sudoers.d/luluctl` entry for that root-owned executable with zero command-line arguments. It runs the system Python in isolated mode. No interpreter, user-writable script or shell gets blanket sudo rights. The script accepts bounded JSON on stdin. It reconstructs changes from the current default archive by UUID or same-formula version pair. It checks the archive hashes, signed extension PID, batch limit and a 60-second restart lock. There is no arbitrary file, process or reload operation.
+
+**Any process running as this user can call the helper directly** while that grant exists, including outside the monitor's approval, signature, package provenance and model checks. Do not provision it on a shared or untrusted account. Arming controls the coordinator. Only removing the grant revokes that system permission. A new install requires a trusted source checkout. Check `permissions status` after an upgrade and repeat installation if the bytes changed.
+
+### Decide from the CLI
+
+Use the short or full ID from `review list`. The examples show alternative decisions on an open question.
+
+```sh
+luluctl review show ab12cd34 --names
+luluctl review decide ab12cd34 investigate
+luluctl review decide ab12cd34 keep
+luluctl review decide ab12cd34 dismiss
+luluctl review remembered
+luluctl review forget ab12cd34
+```
+
+`keep` remembers the matching scope. `dismiss` closes just this incident. `investigate` leaves it open. All three leave the firewall unchanged. The following commands produce a **preview**. Use `allow` for a new permanent signed identity, host and port permission. Use `restore` to disable one redundant passive deny within a previously approved scope.
+
+```sh
+luluctl review decide ab12cd34 allow
+luluctl review decide ab12cd34 restore
+# After checking the app, destination, expiry and restart warning, use the same action.
+luluctl review decide ab12cd34 allow --confirm TOKEN_FROM_PREVIEW
+luluctl repair status
+```
+
+The token binds the first connection, active configuration, original archive, process and proposed action. A changed or closed incident requires fresh verification. The token prevents accidental mismatches. The local account is the owner. A confirmed command announces one restart in the terminal and waits for readback. Filtering may briefly stop. Grant evidence expires after 15 minutes and restoration evidence after two minutes. Applications may need to retry a failed request. A readback alone cannot prove success. Slack, AI, native banners and MCP are unnecessary for terminal confirmation.
+
+### Agent access over MCP
+
+Configure any [MCP stdio host](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) to run the installed executable. Use an absolute command path if the host has a different PATH.
+
+```json
+{"mcpServers":{"luluctl":{"command":"luluctl","args":["mcp"]}}}
+```
+
+The tools are `luluctl_status`, `luluctl_reviews`, `luluctl_review` and `luluctl_propose`. The last checks eligibility and returns the command to review locally. The host cannot supply a confirmation, run a shell command or install the writer through these tools. Default responses omit app names and destinations. Add `--details` to the server arguments only if you trust the host with the filtered details returned for individual incidents. The host may send its tool results to its provider. MCP runs on demand with no open network port. Monitoring continues when the host exits.
+
 
 ## Configure your Mac
 
@@ -31,7 +101,7 @@ luluctl config reset
 | `--unknown` | `observe` lets a first unidentified peer wait for more evidence. `ask` escalates it. | `observe` |
 | `--diagnostics` | `record` can suppress a verified optional diagnostic. `ask` requests review. | `record` |
 | `--fallback` | `off`, `apple`, or `enrolled` for Apple followed by separately confirmed OpenAI BYOK | `enrolled` |
-| `--timeout-ms` | 250–5000 ms for automatic profile selection, or per HTTP socket operation for direct endpoints | 1000 |
+| `--timeout-ms` | 250–5000 ms for automatic model selection and per HTTP socket operation | 1000 |
 | `--notice-seconds` | 6–45 seconds for a new verified service | 6 |
 
 Settings changes are atomic and affect new reviews. A settings change during the warning cancels the pending grant. Reset restores the table defaults, including eligible use of an already enrolled provider. It preserves model configuration, enrollment and existing LuLu rules. Use `luluctl services off` to stop new service grants. Manual decisions, evidence checks and restart limits still apply.
@@ -40,15 +110,12 @@ Settings changes are atomic and affect new reviews. A settings change during the
 
 ```sh
 luluctl model configure --endpoint http://127.0.0.1:8731/v1 --model auto
-luluctl model configure --profile local-model --model auto
 luluctl model test
 luluctl model monitor-test
 luluctl model status
 ```
 
-Choose either a private IPv4 or loopback HTTP(S) endpoint ending in `/v1`, or a Hermes provider profile. For direct endpoints the optional key is read from `LULUCTL_MODEL_KEY` in the calling process. A login job does not inherit your shell environment. A profile uses the configured local HTTP base URL with a port and the existing `HERMES_CUSTOM_<PROFILE>_API_KEY` reference. Use HTTPS where supported and protect the LAN if using HTTP. Never put a key in the URL. `config show` and `services list` show local metadata, so redact their output before sharing.
-
-The decision service must support a models inventory, chat completions with a JSON schema and the returned model ID. Auto selects a supported Halogen model. Supply an exact server model ID to pin a different model. Pinned models do not use the fallback chain. An auto profile has a total helper deadline, including startup and inventory. A pinned profile has a five-second process limit. The installed profile command `luluctl model request-access` can request local network access in a GUI session. A foreground success alone cannot establish access from the monitor.
+Choose a private IPv4 or loopback HTTP(S) endpoint ending in `/v1`. Prefer HTTPS. The optional key is sent as `x-api-key`. The server needs a models inventory, chat completions with a JSON schema and the returned model ID. Auto selects a supported Halogen model. Pin any compatible model by its exact ID to disable automatic fallback. `model request-access` can request local network access from the installed app. A foreground success alone cannot establish background access. Redact local settings and inventory before sharing output.
 
 ### Register a home service
 
@@ -60,7 +127,7 @@ luluctl services inventory
 luluctl services remove 0123456789ab
 ```
 
-Replace the server, container, published host port and removal ID with your own. Discovery reads the configured Komodo Core through the isolated Hermes helper. Set `KOMODO_CORE_URL` to a trusted private IPv4 or loopback origin with an explicit port, and supply `KOMODO_API_KEY` and `KOMODO_API_SECRET` through the existing credential loader. Prefer a read-only account. Use `--container NAME` to limit discovery. Only healthy, running Compose services with unambiguous private TCP mappings on nonprivileged host ports qualify. Discovery does not enroll anything. Existing entries are retained. To change an entry remove it by ID and add its replacement.
+Replace the server, container, published host port and removal ID with your own. Discovery reads the configured Komodo Core through an isolated CLI process. Set `KOMODO_CORE_URL` to a trusted private IPv4 or loopback origin with an explicit port, and supply `KOMODO_API_KEY` and `KOMODO_API_SECRET` using `luluctl credentials set NAME` or the process environment. Prefer a read-only account. Use `--container NAME` to limit discovery. Only healthy, running Compose services with unambiguous private TCP mappings on nonprivileged host ports qualify. Discovery does not enroll anything. Existing entries are retained. To change an entry remove it by ID and add its replacement.
 
 Choose `--role web`, `api` or `inference`. A signed main app must pass code and Gatekeeper checks and contain the exact HTTPS origin. A verified supported browser can qualify for a web frontend. Add `--client PATH` only if you intend to trust a particular Homebrew executable or app for this binding. The CLI validates the installed file against a cached official bottle and signed catalog and records the formula and relative path. Arbitrary scripts and folders are rejected. All scripts executed by an approved interpreter can use its LuLu permission. LuLu cannot narrow it to a script, URL path or TCP alone.
 
@@ -71,11 +138,11 @@ Run `luluctl model monitor-test` to check the actual installed background worker
 
 On an unreachable host during that background test, the isolated helper asks Network.framework for the current route to the same configured LAN endpoint. The diagnostic does not send a key or application data. `host_unreachable_local_network_denied` means macOS refused local network access for this process. See [Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) for local network privacy and app identity. The login job declares its associated bundle and the app explains local network use. Neither sets permission. A successful foreground test is insufficient to establish background connectivity.
 
-The app classifies a block before asking the owner. With a decision model configured, Hermes handles Slack delivery and replies. The monitor skips conversational model review. The Apple model has a separate veto on independently eligible automatic restoration. With Apple review enabled and Halogen set to auto, a failed Halogen decision triggers a single on-device notification review (three-second limit). This fallback is marked `apple-local` and cannot qualify a restoration or replace a second independent review. Unresolved cases reach the owner after the enabled fallbacks finish. `model test` tests Halogen directly so an outage stays visible. Only the separately enabled service policy can qualify a new permission without a click. A lock after a failed write remains in effect until manual inspection. A reviewed failure stays reserved for the same identity, address and port.
+The app classifies a block before asking the owner. With a decision model configured, the local coordinator chooses the next step before delivery. The Apple model has a separate veto on independently eligible automatic restoration. With Apple review enabled and Halogen set to auto, a failed Halogen decision triggers a single on-device notification review (three-second limit). This fallback is marked `apple-local` and cannot qualify a restoration or replace a second independent review. Unresolved cases reach the owner after the enabled fallbacks finish. `model test` tests Halogen directly so an outage stays visible. Only the separately enabled service policy can qualify a new permission without a click. A lock after a failed write remains in effect until manual inspection. A reviewed failure stays reserved for the same identity, address and port.
 
 - Only fixed categories leave the Mac for classification, covering service purpose, app type, signature status and repetition. Model test uses synthetic cases without Slack. Model status lists recent local classifications. The monitor retains the categorical decision with the incident. Model failure sends unresolved events to review. The monitor never waits indefinitely for a model.
 - `model status` includes the last twelve calls with incident prefix, input class, attempts, latency and fixed stage/error codes. The monitor removes these diagnostics with the related incident. Model tests print their own timings and do not write incidents. Prior releases kept only the final result, so historical failures have no stage data.
-- For a single public IP block on 443 with no attached rule, the app checks for one permanent passive deny created within one second for the exact executable and port. Recognized npm or Python registry names give a tentative package hint. Only the category goes to Halogen. The hint cannot create an offer, restore a permission or silence an incident. The Hermes Node label describes its install location and does not identify the calling script. Use `luluctl check "Hermes용 Node.js"` to review retained events.
+- For a single public IP block on 443 with no attached rule, the app checks for one permanent passive deny created within one second for the exact executable and port. Recognized npm or Python registry names give a tentative package hint. Only the category goes to Halogen. The hint cannot create an offer, restore a permission or silence an incident. A Node.js label does not identify the calling script. Use `luluctl check node` to review retained events.
 - Corroborated manual rules and remembered choices stay quiet without a model call. A rotating IP with the same permanent DNS rule retains the decision. An unanswered unverified question for the identical scope is not reissued while open. A verified executable with only a narrowly recognized passive diagnostic endpoint can be recorded locally when the model selects record. A name hint or mixed service evidence cannot do this. A single inconclusive IP or unknown service can wait for another attempt for up to ten seconds after classification. A repeat ends observation early.
 - `check` reads retained LuLu block records for 1–24 hours and current permanent rules. It compares normalized exact app or executable names, displays public service labels, separates current rules from earlier blocks and does not require a running monitor. A missing entry cannot prove network success. Signature verification checks current code identity only. A query does not change rules, contact the target, send a DM or run a model. A missing, inaccessible or oversized snapshot returns a diagnostic.
 
@@ -83,13 +150,13 @@ The app classifies a block before asking the owner. With a decision model config
 
 With automatic model selection with Apple enabled, the app tries Halogen once. A timeout or transport failure can go to the Mac. If that attempt is also unavailable, a separately enabled third provider may classify fixed facts. A valid decision to review ends the chain. The service policy stops on authentication, schema or model identity errors. OpenRouter receives only generic app class, signature status, service type and repetition. It receives no names, network addresses, ports, paths or log excerpts. This fallback cannot authorize a restoration or override a manual decision.
 
-**Before enrollment**, check the [OpenAI provider settings](https://openrouter.ai/settings/integrations/openai) for the workspace used by the Hermes OpenRouter key. Require a prioritized provider key and forbid shared capacity for all applicable models. [OpenRouter's workspace setting](https://openrouter.ai/docs/guides/overview/auth/byok) enforces this billing policy before the request. A response check alone cannot prevent a charge if the workspace setting changes. Turn this option off before changing the workspace or provider settings.
+**Before enrollment**, check the [OpenAI provider settings](https://openrouter.ai/settings/integrations/openai) for the workspace used by the configured `OPENROUTER_API_KEY`. Require a prioritized provider key and forbid shared capacity for all applicable models. [OpenRouter's workspace setting](https://openrouter.ai/docs/guides/overview/auth/byok) enforces this billing policy before the request. A response check alone cannot prevent a charge if the workspace setting changes. Turn this option off before changing the workspace or provider settings.
 
 Run `luluctl model confirm-openai-byok` (optionally with `--model openai/gpt-…`) to make one billable synthetic request using `openai/gpt-5.4-nano` by default. The app pins the OpenRouter credential fingerprint only after a successful OpenAI response with `usage.is_byok` true. Only OpenAI is selected, provider fallback is disabled and data collection is denied. The helper rejects a changed credential. Missing BYOK evidence or a mismatched model or provider disables the enrollment. Use `luluctl model status` to inspect and `luluctl model disable-byok` to withdraw consent. The ordinary monitor probe does not call OpenRouter.
 
-## Verified services for a new app · Preview 0.15.0
+## Verified services for a new app · Preview 0.16.0
 
-`luluctl services enable` opts in to new persistent grants. It requires the installed supervisor, armed recovery, detailed owner DM and configured Halogen. Check `luluctl services status` for the enable time, restart availability, recent incident prefixes, service classes and outcomes. Use `luluctl review show ID --names` locally for context. `luluctl services off` stops new grants and cancels pending work before application. Previously granted permissions remain in LuLu.
+`luluctl services enable` opts in to new persistent grants. It requires the installed supervisor, armed recovery and a configured decision endpoint. Check `luluctl services status` for the enable time, restart availability, recent incident prefixes, service classes and outcomes. Use `luluctl review show ID --names` locally for context. `luluctl services off` stops new grants and cancels pending work before application. Previously granted permissions remain in LuLu.
 
 The first blocked request can fail. For Internet services, on a fresh block after opt-in the monitor looks for an exact, active passive deny and a named destination in the same signed LuLu extension's records. A numeric first peer needs a matching, named retry. A hostname inferred from timing cannot qualify. The code signature must match the LuLu signing key. Manual blocks, remembered decisions for the same scope, conflicting grants, changed or relocated reviewed binaries, suspected diagnostics and known shared hosts do not qualify.
 
@@ -122,19 +189,20 @@ An optional owner-only `folder-evidence.json` in the local state directory holds
 ## Following Homebrew upgrades
 
 ```sh
+luluctl brew enroll FORMULA
 luluctl brew status
 luluctl brew check
 luluctl brew enable
 luluctl brew off
 ```
 
-This opt-in feature runs in the installed monitor with recovery armed. First enable binds active path permissions from the local folder review to their formula, version, relative executable path and rule identifiers. Re-enabling resumes that list. It does not absorb later permission changes. Status lists enrolled and excluded formulae, pending version changes, the last scan and recent attempts. Check verifies local cached bottles without modifying LuLu. A missing old download or a catalog already listing the next release is common. Only the new bottle is required when upgrading.
+Before first enable, enroll each desired formula with existing path permissions, using its actual name. Enrollment requires a matching current cached bottle and records verified local evidence. This opt-in feature runs in the installed monitor with recovery armed. First enable binds active path permissions from the local folder review to their formula, version, relative executable path and rule identifiers. Re-enabling resumes that list. It does not absorb later permission changes. Status lists enrolled and excluded formulae, pending version changes, the last scan and recent attempts. Check verifies local cached bottles without modifying LuLu. A missing old download or a catalog already listing the next release is common. Only the new bottle is required when upgrading.
 
 The worker checks the active Homebrew opt links every four seconds and waits for a stable change. It requires a newer stable Apple Silicon Homebrew/core bottle, a matching receipt and the same relative executable within the same formula. It verifies Homebrew's signed cached packages catalog against the pinned public key and checks the bottle SHA-256. The installed executable must match the authenticated bytes. For relocated executables, the verifier uses the installed Homebrew Ruby and ruby-macho library on a temporary copy to reproduce prefix changes. The comparison includes ad-hoc signing data. No candidate is run. The local Homebrew installation and the user account must be trusted. This checks the selected executable and app metadata, not every dependency or script it can load.
 
 The worker supports the arm64_golden_gate catalog format. It downloads nothing. A foreign tap, source build, missing or outdated catalog, missing bottle, changed permissions, new manual policy or unsupported scope prevents automatic migration. Unsupported changes get up to three read-only checks per observed version per monitor run. They remain visible in status and ordinary block review still applies. There is no periodic permission sweep.
 
-The monitor batches verified upgrades, uses the existing restart lock and six-hour quiet period, and requires both an acknowledged owner DM and a Mac warning before a 20-second cancellation window. Use `luluctl brew off` before writing starts to cancel. It checks the package and rules again, previews changes on a private copy and preserves only the same address and port scopes. An applicable old block is carried forward as an explicit block before the allow. Old permits are disabled. A new passive block can be retired only with a fresh matching LuLu event inside the old scope. Direct manual denies remain protected. A single restart applies the batch. The monitor waits for the new extension’s filter start record and verifies the process again before reporting success. If the rules are confirmed but that record is unavailable, history records `filter_unconfirmed` without repeating the restart. Uncertain writes latch the existing failure lock. The history records attempts and no attempted package version is automatically applied twice.
+The monitor batches verified upgrades, uses the existing restart lock and six-hour quiet period, and requires a Mac warning and acknowledgement of any configured DM before a 20-second cancellation window. Use `luluctl brew off` before writing starts to cancel. It checks the package and rules again, previews changes on a private copy and preserves only the same address and port scopes. An applicable old block is carried forward as an explicit block before the allow. Old permits are disabled. A new passive block can be retired only with a fresh matching LuLu event inside the old scope. Direct manual denies remain protected. A single restart applies the batch. The monitor waits for the new extension’s filter start record and verifies the process again before reporting success. If the rules are confirmed but that record is unavailable, history records `filter_unconfirmed` without repeating the restart. Uncertain writes latch the existing failure lock. The history records attempts and no attempted package version is automatically applied twice.
 
 The private state directory holds the before-batch archive named `brew-before-<id>.plist`. For rollback, stop future transfers, compare the current rules against the relevant backup, verify which version is still installed, and restore only the affected permissions and exceptions. Do not restore an unrelated snapshot over newer edits. The monitor does not install or roll back Homebrew packages.
 
@@ -148,30 +216,30 @@ The first lines identify the app, the executable that made the connection and it
 
 **App names on Mac.** Some iOS apps run through a temporary wrapper with a short internal name. The owner card uses the localized name when the logged wrapper and exact rule records point to one bundle identifier and macOS finds a single matching installation with the expected executable. Display formatting preserves spaces, Korean text and title punctuation. The original paths and rule identities remain unchanged. If the match is ambiguous, the card falls back to the available short name.
 
-**First encounter.** No registration is needed. In legacy review mode, the first question goes out while analysis runs. For an unfamiliar app, the Mac looks for its display name, declared category, helper status and code signature. For a standalone executable, it checks process names and start times without reading arguments. A single matching process that predates the event can suggest a parent app. The block record has no reliable caller ID. If several copies are running or the process has exited, the caller can remain unknown.
+**First encounter.** No registration is needed. In Apple-only mode, the first question goes out while analysis runs. For an unfamiliar app, the Mac looks for its display name, declared category, helper status and code signature. For a standalone executable, it checks process names and start times without reading arguments. A single matching process that predates the event can suggest a parent app. The block record has no reliable caller ID. If several copies are running or the process has exited, the caller can remain unknown.
 
-The optional on-device model can classify filtered app and executable names, a possible parent and a verified signing identifier. A host label such as `login` or `sync` is a clue. In legacy review mode, Hermes uses the classifications to describe what the app might do, why it might connect and what symptom to check. The open card distinguishes declared categories from guesses and shows the explanation above the counts. An inferred role cannot change the buttons, suppress a question or authorize a connection.
+The optional on-device model can classify filtered app and executable names, a possible parent and a verified signing identifier. A host label such as `login` or `sync` is a clue. In Apple-only mode, luluctl uses the classifications to describe what the app might do, why it might connect and what symptom to check. The open card distinguishes declared categories from guesses and shows the explanation above the counts. An inferred role cannot change the buttons, suppress a question or authorize a connection.
 
 The owner DM can include filtered executable and app names, a registered display label, the reason a direct approval is unavailable and the limited service details below. The remote reviewer receives only predefined categories and counts. The profile, raw paths and log records stay local.
 
 ## Owner questions
 
-With the installed supervisor and detailed owner DM enabled, send the decision card as soon as the block and available actions have been checked. Parallel conversational review applies only in legacy mode. The old event banner and second assessment banner are suppressed. The ordinary local JSONL consumer keeps its original semantics.
+With the installed supervisor and detailed owner DM enabled, send the decision card as soon as the block and available actions have been checked. Apple-only review may finish after the card arrives. The old event banner and second assessment banner are suppressed. The ordinary local JSONL consumer keeps its original semantics.
 
 - A quiet manual block requires a LuLu verdict naming a permanent user deny and one matching active user deny in the default archive. Match the executable path, exact rule address and port. A numeric peer may have matched a named rule. Conflicting names or ports, stale or ambiguous rules and unreadable archives cannot qualify. An App Store identifier in the rule path is accepted only when the matching user allow links that key to the logged bundle in /Applications and codesign verifies the App Store signature and identifier. This additional check only affects notifications. For a relocated iOS wrapper the logged rule must name the same wrapper and executable suffix and match a unique active archive deny at its exact rule path and endpoint.
-- A name such as `metrics` or `analytics` cannot establish the purpose of a connection. These hints mark the event `unverified` and stop automatic recovery. In legacy mode, without the evidence above or a matching owner decision, even two keep votes lead to an owner question. An older silent AI decision cannot absorb a fresh unverified block. The CLI does not inspect network payloads.
+- A name such as `metrics` or `analytics` cannot establish the purpose of a connection. These hints mark the event `unverified` and stop automatic recovery. A keep vote alone cannot suppress an owner question. An older silent AI decision cannot absorb a fresh unverified block. The CLI does not inspect network payloads.
 - A confirmed keep decision suppresses new questions until explicitly forgotten. The match is a digest of the executable path, rule description and peer. For consistent permanent DNS rules the named peer replaces the rotating IP. Manual, muted, unverified and other traffic for the same executable have separate incident groups. A burst closes after 15 quiet minutes. While a question is outstanding, the same executable can join that question across unverified and other categories. A keep response applies only to the first connection.
-- An eligible automatic recovery uses the advance warning described below. All other unresolved incidents ask once via the configured Hermes Slack DM. No delivery receipt or an interrupted send leads to the Mac fallback. A lost receipt can mean both are visible. Never retry the same DM automatically. A stalled review has a 30-second fallback. A late review cannot take over a question. The normal 120-second freshness cutoff applies.
+- An eligible automatic recovery uses the advance warning described below. All other unresolved incidents ask once via the configured Slack DM or locally. No delivery receipt or an interrupted send leads to the Mac fallback. A lost receipt can mean both are visible. Never retry the same DM automatically. A stalled review has a 30-second fallback. A late review cannot take over a question. The normal 120-second freshness cutoff applies.
 
-### Hermes owner DM
+### Optional owner DM
 
 Use `--owner-details` only with a trusted private DM. One Slack card shows the app where available, time, count, matched rule type and up to five destinations. A small list of public service endpoints supplies labels. A service label does not establish which data was transferred. Ordinary review cards omit unfamiliar domains and IPs. An actionable new grant discloses its exact filtered host or public IPv4 address, port and signing identifier to that owner DM. Private paths, raw log messages and tokens stay off Slack. Network history is reconstructed in memory from Unified Log. If the original event cannot be verified in the 120-second window, the card falls back to category and aggregate data. The names option for local review can look back up to 15 minutes.
 
 The installed monitor uses an OS log stream to wake the snapshot reader. Only a complete validated snapshot can advance the durable cursor. Overlap and the two-second polling fallback continue if the stream stalls or stops. The stream cannot supply approval data.
 
-**Legacy review only.** Hermes produces a verdict and a short explanation in the initial review. On a new connection you can act while review is pending. When the review finishes, a single best-effort edit adds the analysis to the still-open DM. The model cannot add an action or overwrite a claimed decision. Refresh uses a short-lived in-memory button value. A restart can skip that edit and leaves the original buttons usable. A timeout still lets the owner act. Analysis and inspection leave the decision open.
+**Apple-only review.** The initial review produces a local verdict. On a new connection you can act while review is pending. When the review finishes, a single best-effort edit adds the analysis to the still-open DM. The model cannot add an action or overwrite a claimed decision. Refresh uses a short-lived in-memory button value. A restart can skip that edit and leaves the original buttons usable. A timeout still lets the owner act. Analysis and inspection leave the decision open.
 
-**When Allow is missing.** A first block can show an IP address while the stored rule names a domain. Retry the same operation in the app. For a delivered, unanswered question, a new matching block can identify the rule. The monitor checks recent attempts observed since startup, within the original owner window. It rechecks the sender, boot, executable, peer, exact rule and eligibility before editing that same DM. A confirmed edit replaces the old buttons with new ones and records the offer. In legacy mode Hermes can then update its explanation using the service category. An unrelated retry, a closed question or a missed deadline cannot authorize anything. The monitor never generates network traffic for this check.
+**When Allow is missing.** A first block can show an IP address while the stored rule names a domain. Retry the same operation in the app. For a delivered, unanswered question, a new matching block can identify the rule. The monitor checks recent attempts observed since startup, within the original owner window. It rechecks the sender, boot, executable, peer, exact rule and eligibility before editing that same DM. A confirmed edit replaces the old buttons with new ones and records the offer. An unrelated retry, a closed question or a missed deadline cannot authorize anything. The monitor never generates network traffic for this check.
 
 **Several approvals at once.** The first accepted click claims the restart before the warning goes out. A conflicting approval is cancelled with an explanation. Each request is tied to the original filter process and rule snapshot. After a verified restart, a 60-second minimum interval survives monitor restarts. A click during that interval receives a retry time when the original offer still verifies. An invalidated offer needs a fresh review. No deferred approval runs at the end of the interval. The existing six-hour restriction on unattended recovery still applies. Use `luluctl repair status` to see `restart_wait_seconds`.
 
@@ -183,48 +251,21 @@ The installed monitor uses an OS log stream to wake the snapshot reader. Only a 
 | 계속 차단 · 다시 묻지 않기 | Keep the block. Remember the first connection's fingerprint until forgotten. No new firewall rule is created. |
 | 이번만 닫기 | Close this incident with no saved preference. The next incident receives a fresh review. |
 
-**Manual approval for a new app**. Outside the opt-in verified service policy, a new grant requires a real owner button from a newly issued card. The Slack card shows the signed app identity, destination, port, effect and deadline. Old cards, synthetic tests, typed replies, model output and event consumers cannot authorize a grant. An unavailable or late model does not take the decision away from the owner.
+**Manual approval for a new app**. Outside the opt-in verified service policy, a new grant requires a confirmed CLI preview or a valid owner button on a newly issued card. The Slack card shows the signed app identity, destination, port, effect and deadline. Old cards, synthetic tests, typed replies, model output and event consumers cannot authorize a grant. An unavailable or late model does not take the decision away from the owner.
 
 The supervisor re-reads the incident from Unified Log and checks the signed sender, code identity, original archive digest, unique passive deny, application path and exact destination. A numeric peer can establish a DNS name only through the matching LuLu rule, including a corroborating retry on the same peer, port, process and boot. A literal public IPv4 rule can also qualify. No DNS guess, wildcard, private IP, protected deny or suspected telemetry qualifies. Only the first connection in an incident is eligible. The owner can approve a specific port from 1 through 65535 until 14 minutes 30 seconds after that block. Revalidation ends at 15 minutes. This window applies only to a previously sent card. It does not replay old events.
 
-Slack must confirm the warning update on the same DM. The coordinator verifies the native warning submission and proceeds immediately after a direct owner click. There is no cancellation countdown on this path. It then uses the pre-existing writer to append one exact user allow to that signing key. LuLu 4.6.0 uses the last exact match in its item rule array. The earlier passive deny remains intact. The permission covers that signed identity, including matching app copies and subsequent connections to that endpoint, without a protocol restriction. The supervisor verifies the append, requests one reload and checks the rule order and signed filter after restart. Filtering may briefly stop. As soon as the signed filter and rule pass readback, the card tells the owner to retry. The final verdict replaces that status after observation in the same DM. A failed final update can leave the warning visible, so check `luluctl repair status`. No retries. To undo the permission, disarm, compare the timestamped backup and remove only the new user allow in LuLu.
+Slack must confirm the warning update on the same DM. The coordinator verifies the native warning submission and proceeds immediately after a direct owner click. There is no cancellation countdown on this path. It then uses the bundled writer to append one exact user allow to that signing key. LuLu 4.6.0 uses the last exact match in its item rule array. The earlier passive deny remains intact. The permission covers that signed identity, including matching app copies and subsequent connections to that endpoint, without a protocol restriction. The supervisor verifies the append, requests one reload and checks the rule order and signed filter after restart. Filtering may briefly stop. As soon as the signed filter and rule pass readback, the card tells the owner to retry. The final verdict replaces that status after observation in the same DM. A failed final update can leave the warning visible, so check `luluctl repair status`. No retries. To undo the permission, disarm, compare the corresponding backup and remove only the new user allow in LuLu.
 
-The restore button is bound to a digest of the original rule archive, rule ID, connection identity and extension process. The supervisor independently matches the original event again. It checks the deadline, current armed policy, both successful reviews, existing permission, signature, cooldown and prior attempts. Only the explicit owner decision can proceed after a model recommended keeping a block. On new restore cards the same-message advance warning and native warning still apply. Unattended recovery, verified services and legacy restore cards retain the 20-second cancellation delay. The Slack callback cannot supply a destination or invoke the writer. Stale requests cannot create an exception. Check `repair status` if an update fails.
+The restore button is bound to a digest of the original rule archive, rule ID, connection identity and extension process. The supervisor independently matches the original event again. It checks the deadline, current armed policy, completed reviews, existing permission, signature, cooldown and prior attempts. Only the explicit owner decision can proceed after a model recommended keeping a block. On new restore cards the same-message advance warning and native warning still apply. Unattended restoration has a 20-second cancellation delay. Verified services use the configured warning interval. The Slack callback cannot supply a destination or invoke the writer. Stale requests cannot create an exception. Check `repair status` if an update fails.
 
-The Hermes [Socket Mode adapter](macos/luluctl-actions/__init__.py) uses the existing Slack app. It acknowledges button events and passes only the action, opaque value and message, sender and DM identifiers to the CLI. The CLI checks the configured home DM, its one-to-one owner against the allowed users, the original Slack timestamp, a random button value and an open incident. Duplicate or mismatched clicks cannot grant access. A failed Slack update can leave an old card visible. The local decision is authoritative. Hermes also supports text replies such as `luluctl ab12cd34 유지` or `luluctl ab12cd34 점검` via the [reply instructions](macos/luluctl/SKILL.md). The latter relies on the agent in the conversation for follow-up.
+## Automatic restoration and rollback
 
-```sh
-luluctl review list
-luluctl review show ab12cd34 --names
-luluctl review remembered
-luluctl review forget ab12cd34
-```
+Automatic restoration requires an armed baseline, a configured decision endpoint and a positive second check from Apple. Both checks can veto. Only fresh automatic denies under existing permanent signed permissions qualify. The monitor requires an accepted Mac warning and, if a DM is configured, an acknowledged advance message. Run `luluctl repair off` during the 20-second warning to cancel. Native submission does not prove the banner was visible. Automatic restoration and migration share the six-hour quiet period. Manual confirmation cannot override a failed or in-flight attempt.
 
-Use a real incident ID. Local `review decide ID keep` and `review decide ID dismiss` record an answer. The `investigate` option returns facts for the caller and leaves the decision open. These commands cannot change permissions. A Mac fallback is short and supplies a text command. Recovery warnings keep their separate safety template.
+The writer saves a private root-owned snapshot under `/private/var/db/luluctl/before-<digest>.plist`, atomically replaces the default archive and requests a single restart of the verified extension. It cannot coordinate with unrelated editors. Do not use another editor during application. The CLI reopens the GUI, verifies the active signed extension and rule, and watches natural verdicts for up to 20 seconds. `readback_only` means an actual allow remains unconfirmed. `allowed_observed` means LuLu recorded a matching allow. A failed or interrupted apply may have changed the archive. Inspect LuLu and `repair status` before taking further action. Never delete the incident database to defeat a lock.
 
-The supervised bundle includes the adapter and reply instructions under Contents/Resources. Install the adapter in the owner Hermes profile's plugins/luluctl-actions folder and the instructions in skills/luluctl/SKILL.md. Enable the plugin via `hermes plugins enable luluctl-actions --no-allow-tool-override`. Check callback activation before opting into detailed cards. Use `luluctl review configure --apple --hermes --slack-dm DXXXXXXXXXX --owner-details` only with the verified owner DM. This requires the existing Hermes Slack and SDK setup including access to DM metadata. `luluctl review button-test` sends a real synthetic card. Avoid repeated sends. To return to text-only delivery first reconfigure without the details flag. To downgrade the local app, stop its login job, restore the previous 0.11.2 bundle and corresponding checkout, keep private state and start the previous job using that checkout. The previous launch configuration has no automatic restart.
-
-## Optional recovery adapter
-
-The public v0.3.1 tag and Homebrew formula provide monitoring and review. This feature branch includes a recovery adapter. The privileged writer is not distributed. Without a separately provisioned matching writer the write path is unavailable and its integration tests are skipped. Do not replace the checksum or grant blanket sudo access. The adapter depends on a pre-existing, pinned local administrator tool. No installer adds privileges. Do not enable this on another host or grant new permissions for it.
-
-```sh
-luluctl repair check     # version, processes, configuration, writer hash and permission checks
-luluctl repair status    # armed flag, heartbeat, attempt history and lock
-luluctl repair off       # stop new attempts and cancel during the warning period
-```
-
-After approval, `luluctl repair arm` freezes hashes of existing permanent user allow rules. Re-arming after disarming takes a fresh snapshot. Only the installed supervisor (`luluctl monitor`) can run the coordinator. Ordinary event commands, fixtures and model outputs cannot apply changes. The supervisor, review thread and coordinator share one login job.
-
-Restoring a prior permit automatically requires every condition below. The explicit Slack grant described above has a separate authorization check.
-
-1. The first event must be traceable to the live signed LuLu 4.6.0 extension. Only the default passive-block profile is supported. The exact signed executable, signing key, DNS host and port must match a single active passive deny created after arming and within 120 seconds. The allowed ports are 53, 80 and 443. IP literals, ambiguous names, telemetry heuristics, pre-existing denies, user blocks and unsupported matches are excluded. Recognition of telemetry is heuristic.
-2. A previously recorded user allow must still cover that executable and endpoint. A pre-existing wildcard can cover an endpoint. No new allow is created. The adapter only disables the one redundant passive rule by UUID. Newly added app permissions are outside the frozen set.
-3. Both model reviews must succeed before the supervisor can reserve a recovery. Either model can veto with keep. A verify or narrow assessment still requires all independent checks. Repeated paths are grouped, so a later endpoint in an open incident cannot independently trigger a repair.
-4. A confirmed advance DM explains why the app and network extension need one restart. Notification Center must also accept a native warning. After 20 seconds the supervisor rechecks authorization, file contents, signatures, rule identity and process IDs. Disarm during this period to cancel. After the write begins, let the one operation finish. Confirmation of submission does not prove a person saw it.
-5. The installed writer saves a backup next to the archive. The coordinator checks the exact archive change before requesting one extension reload and reopening the UI. **Filtering may be interrupted during restart.** This is an unofficial offline archive edit, not a supported live API. No other rule editor should run concurrently. A final check verifies the changed rule, a new signed extension process and active filter status. It observes natural verdicts for 20 seconds without generating traffic. A LuLu allow verdict cannot prove application success.
-
-`readback_only` means the rule and filter checks passed without proof of an allowed retry. `allowed_observed` requires an actual matching allow log. Allow debug logs may be unavailable. A failed operation, new block or interrupted in-progress record locks automatic application for manual inspection. The same identity and endpoint cannot be attempted twice. Automatic and restore attempts require a six-hour quiet period. The owner may authorize a different exact connection sooner. Concurrent operations and retries on the same identity and endpoint remain blocked. Attempt hashes and status survive cleanup. Do not delete state to clear a lock. To undo a confirmed change, disarm, inspect the writer backup and restore only the affected passive rule in LuLu after checking for subsequent changes.
+To withdraw access, run `luluctl services off`, `luluctl brew off` and `luluctl repair off`, wait for any active operation to finish, then run `luluctl permissions remove` before uninstalling. Removal deletes the managed sudo rule and writer, retaining backups and previously applied firewall rules. Compare subsequent edits before removing an appended allow or re-enabling a disabled rule in LuLu. Use `make stop` to unload the matching monitor. For an upgrade from a previous development build, disarm before replacing the bundle, preserve private state and reconfigure routes and the model endpoint explicitly. Old external provider profiles and agent settings are unsupported.
 
 ## Try it first
 
@@ -290,29 +331,59 @@ Run `luluctl monitor --history` to see up to 256 transitions in chronological or
 - Ten minutes of successful scans with no gap longer than 15 seconds restore the allowance. A completed monitor restart never issues a firewall reload. Existing decision, delivery, rule reservation and deduplication records stay in place. A gap over 120 seconds is reported. Older traffic is not replayed.
 - If `monitor.stopped` is true, inspect the last error and `luluctl doctor`. Resolve the cause before running `make stop` and `make start` from the supervised checkout. A deliberate start resets the guard. Avoid deleting the incident database.
 
-## Optional AI review
+## Optional Slack delivery
 
-A new desktop incident can start a review automatically. With Hermes enabled, see Owner questions above. Without Hermes, the desktop sends an initial alert and stores any Apple assessment locally. Any expansion of existing access requires a separate decision.
-
-Each invocation of `review configure` **replaces** the enabled routes. These examples are alternatives. Use the installed command with the standard desktop monitor.
+For Slack, create a persistent environment after cloning and use this install command **in place of** the default `make install`. Keep the environment for the lifetime of the bundle.
 
 ```sh
-luluctl review configure --apple
-luluctl review configure --hermes
-luluctl review configure --apple --hermes --slack-dm DXXXXXXXXXX
-luluctl review list
+python3 -m venv "$HOME/.local/share/luluctl/venv"
+PY="$HOME/.local/share/luluctl/venv/bin/python"
+"$PY" -m pip install 'slack-sdk>=3.35,<4'
+make install PYTHON="$PY"
 ```
 
-- **Apple** uses the on-device Foundation Models framework. It needs Apple Intelligence enabled and a model available. No automatic cloud fallback.
-- **Hermes** uses your existing Hermes model provider. This may incur charges. The adapter expects a trusted Hermes installation in `~/.hermes/hermes-agent` with `venv/bin/python`, managed bootstrap and the AIAgent Python API. It requests no tools, disables context files, memory and background review, and refuses to run with a nonempty tool list. Hermes can still include its own system prompts and apply provider settings. The adapter depends on Hermes internals and may need updates.
-- **Slack** requires Hermes and a configured bot in `~/.local/bin/hermes`. Replace the example with your own Slack DM channel ID beginning with D. Check the recipient before enabling. No new token is issued. The ID is stored in a private local settings file. A DM is marked sent only after an explicit successful response with a message ID. Unconfirmed sends are not retried automatically.
-- **Check** with `luluctl review test` using synthetic facts and the enabled models. Add `--send-test` to request a single test DM. Disable all new reviews with `luluctl review configure`. In-flight requests cannot be recalled.
+Use your own Slack app, an existing one-to-one DM and the owner's user ID. The bot needs access to that DM, including `im:read` and `chat:write`. Enable Interactivity for buttons. For direct [Socket Mode](https://docs.slack.dev/tools/python-slack-sdk/socket-mode/) also enable Socket Mode and use an app-level token with `connections:write`. No credential is issued by luluctl.
 
-The first review uses executable category, uncertainty flag and counts of enabled allow and block rules. The combined Hermes review adds attempt count, a coarse service category and corroboration status. Unregistered app questions can also include fixed categories for app type, evidence source, component, signature, network type and host clue. The remote model receives no executable or app names, signing identifiers, raw logs, paths, destinations or ports. The optional detailed card also discloses a filtered app name, signing identifier and exact eligible destination to the owner DM. The detailed DM can include a length- and character-limited Korean model reply. Model text is never executed. Review history stays local. The external provider and Slack may retain requests you explicitly enable.
+The installed launcher supports `luluctl credentials --help`. Enter each value at the hidden prompt. Keychain items use the service `io.github.jaeiclee.luluctl`. Use `credentials remove NAME` to remove one. A shell variable with the same name takes precedence for that process. Shell exports generally do not reach a login job. Restart the monitor after credential changes. All code running in the selected interpreter must be trusted with the integration credentials loaded for that command.
 
-To investigate, match the short ID in `review list` to the app hash, then use `rules inspect ID --names` or `events recent --names`. A keyword can flag an unrelated service or miss a diagnostic service. The models cannot know which action failed or confirm the destination. Conflicting assessments require human review. A narrow exception is a suggestion to investigate, never an approval.
+```sh
+luluctl credentials set LULUCTL_SLACK_OWNER
+luluctl credentials set LULUCTL_SLACK_BOT_TOKEN
+luluctl credentials set LULUCTL_SLACK_APP_TOKEN
+luluctl review configure --slack-dm DXXXXXXXXXX --owner-details --slack-mode socket
+luluctl setup
+```
 
-Review records are queued atomically with new incidents. A separate thread in the same process checks the queue. Each failed model can be retried once within the two-minute freshness window. No old history is submitted when you enable a route. In `review list`, done is 0 for waiting, 1 for completed, and -1 for failed, expired or policy-changed jobs. Check individual channel results before acting.
+Each `review configure` replaces the previous review route. Select one delivery policy at a time. A summary-only route needs no app token. An unavailable direct button receiver falls back to a Mac notification. After three failed socket connections change the route or deliberately restart the monitor after resolving the issue.
+
+| Desired behavior | Command |
+| --- | --- |
+| Local only | `luluctl review configure` |
+| On-device review, local alerts | `luluctl review configure --apple` |
+| Summary to your DM | `luluctl review configure --slack-dm DXXXXXXXXXX` |
+| Direct buttons with Apple review | `luluctl review configure --apple --slack-dm DXXXXXXXXXX --owner-details --slack-mode socket` |
+| Existing trusted Slack receiver | `luluctl review configure --slack-dm DXXXXXXXXXX --owner-details --slack-mode relay` |
+
+In relay mode the receiver verifies Slack authenticity, acknowledges the event, then writes one decoded Slack `block_actions` payload to `luluctl review slack-action` on stdin. The CLI rechecks the DM, owner, original timestamp, one-time button key and current incident. It assumes a trusted local relay. Do not expose this command as an HTTP endpoint. Avoid competing Socket Mode clients on an existing bot. Run `review button-test` only when you intend to send one synthetic DM. A successful send does not verify the click path.
+
+### Example with local automation
+
+For a local decision endpoint, Apple veto on restoration, verified services and a private DM, first finish the install, Slack and permission steps above. Replace the sample endpoint, model and DM. Use `credentials set LULUCTL_MODEL_KEY` only if the endpoint needs a key. Start with service automation off and check the background probe before enabling it.
+
+```sh
+luluctl model configure --endpoint http://127.0.0.1:8731/v1 --model auto
+luluctl config set --home verified --internet verified --unknown observe --diagnostics record --fallback apple
+luluctl review configure --apple --slack-dm DXXXXXXXXXX --owner-details --slack-mode socket
+luluctl setup
+luluctl model test
+luluctl model monitor-test
+luluctl repair status
+luluctl services enable
+luluctl services status
+```
+
+To use the same decision policy locally, replace the review line with `luluctl review configure --apple`. Apple review requires Apple Intelligence and the on-device Foundation Models runtime. The CLI can operate without any model. No homelab webhook is configured or contacted. Other integrations can consume the [local JSONL stream](#local-integrations--jsonl-v1). This is a separate event consumer and does not turn raw blocks into approval requests.
+
 
 ## What the commands show
 
@@ -352,9 +423,17 @@ A successful poll emits at most one line. An empty response has no available wor
 
 Run `events ack --state ./queue --consumer reader-one ID ATTEMPT` only after success. On failure use `events fail` with the same arguments. A lease lasts up to 10 seconds. The same incident ID can be retried after a lost receipt, so deduplicate at the consumer. Explicit failures back off for 2 and 4 seconds. Delivery stops after 3 attempts or 120 seconds. Desktop counts use `native` or `script` for accepted Mac submissions, `dm` for confirmed questions, `quiet` for silent handling, `answered` for recorded responses and `recovery` for reserved attempts. Check `repair status` for the actual outcome. These are distinct from user acknowledgements. Inspect a custom queue with `events status --state ./queue --consumer reader-one`.
 
+## Before relying on automation
+
+Check a fresh event in `review list` and confirm the app, signing identifier, destination, port and remaining time against LuLu. Confirm that a manual denial cannot be offered. Compare the preview with the effective rule. Verify a single local restart warning and, if enabled, the intended Slack DM and one matching in-place update. Check `repair status`, the LuLu UI and the filter's enabled state after a supervised test. Confirm the original operation succeeds on retry and that unrelated rules remain unchanged. Stop on any failed, unconfirmed or duplicate action. Review backups and the account grant before enabling automatic service or package handling.
+
 ## Development and provenance
 
 `make test` builds the portable zipapp and exercises synthetic records through the CLI. Tests include bursts of 240, same-name executables, restarts, overlap, stale history, denied access, corruption, redaction, atomic rollback, concurrent claims, retry limits, receipts and notification routing. Fixtures use `--fixture-stdin` and cannot post desktop alerts. No live traffic is generated. `make bundle` additionally compiles the macOS entry point and renders the icon.
+
+Preview verification on macOS with LuLu 4.6.0 used a clean source export and temporary home. All 207 tests passed without skips. The installed launcher passed signature verification, detected the running filter in read-only checks, handled local policy and model configuration, and served four MCP tools. System Python and the build interpreter produced identical bytes on a synthetic grant. A temporary installation rehearsal validated the sudoers fragment with `visudo`, checked file modes and exercised removal using a simulated owner. Writer tests used temporary archives with process operations mocked.
+
+Live administrator provisioning, Keychain writes, a real Slack round trip, automatic rule enforcement and restart behavior on a second Mac remain unverified. No real incident or firewall restart was generated for these checks.
 
 This independent tool uses the [LuLu 4.6.0 log format](https://github.com/objective-see/LuLu/blob/v4.6.0/LuLu/Extension/FilterDataProvider.m#L1053-L1058) and [rule constants](https://github.com/objective-see/LuLu/blob/v4.6.0/LuLu/Shared/consts.h) for interoperability. These interfaces may change. Objective-See does not sponsor or endorse this project. LuLu, its extension and its artwork are not included.
 

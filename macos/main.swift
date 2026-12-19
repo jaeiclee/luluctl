@@ -3,6 +3,7 @@ import AppKit
 import UserNotifications
 
 let args = Array(CommandLine.arguments.dropFirst())
+credentials(args)
 func result(_ text: String, _ code: Int32 = 0) -> Never {
     print(text)
     exit(code)

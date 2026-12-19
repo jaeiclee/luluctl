@@ -45,7 +45,7 @@ class Attribution(unittest.TestCase):
         raw=snapshot(*rows).encode()
         records=events.parse(raw,time.time())
         row=dict(id=digest("incident:"+records[0].key),app=records[0].app,first=records[0].at,
-                 last=records[-1].at,total=44,category="other",target="other",done=1,hermes="verify",
+                 last=records[-1].at,total=44,category="other",target="other",done=1,
                  allows=0,blocks=2)
         return row,notice.describe(row,snapshot=raw)
 

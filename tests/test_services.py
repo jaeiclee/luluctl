@@ -71,7 +71,7 @@ class Service(unittest.TestCase):
         self.db.execute("UPDATE repair_config SET armed=?",(time.time()-5,))
         self.db.execute("UPDATE service_config SET since=?",(time.time()-4,))
         self.armed=recovery.active(self.db)
-        self.cfg=dict(triage.policy(True,True,"D123456789",True),
+        self.cfg=dict(triage.policy(True,"D123456789",True),
                       decision=dict(provider="halogen",model="auto",host="127.0.0.1",port=8731))
         self.file=self.root/"fixture.plist"
         self.at=round(time.time(),6)
@@ -101,24 +101,19 @@ class Service(unittest.TestCase):
         self.enterContext(patch("events.snapshot",side_effect=lambda _:snapshot(*self.items)))
         self.send=mock("triage.send","sent")
 
+        self.enterContext(patch("studio.commit",side_effect=self.commit))
+
+    def commit(self,job,after):
+        self.assertEqual(job["op"],"grant")
+        self.assertEqual(studio.rule_writer.render(self.file.read_bytes(),job),after)
+        self.file.write_bytes(after)
+        self.actions.extend(["add"]*len(job["items"])+["reload"])
+        self.health.return_value=(112,(333,EXT))
+
     def run_command(self,*cmd,**kwargs):
-        if cmd[0]=="/usr/bin/open":
-            self.actions.append("open")
-            return "",""
-        if cmd[0]=="/usr/bin/sudo":
-            self.assertEqual(cmd[:4],("/usr/bin/sudo","-n",*studio.writer()))
-            self.actions.append(cmd[4])
-            if cmd[4]=="reload":
-                self.health.return_value=(112,(333,EXT))
-                return "respawned",""
-            cmd=(*studio.writer(),"--file",str(self.file),*cmd[4:])
-        self.assertEqual(cmd[:3],(*studio.writer(),"--file"))
-        self.assertEqual(cmd[4],"add")
-        self.assertIn("--match",cmd)
-        self.assertEqual(cmd[-1],"exact")
-        self.assertNotEqual(Path(cmd[3]),studio.ARCHIVE)
-        result=subprocess.run(cmd,capture_output=True,text=True,check=True)
-        return result.stdout,""
+        self.assertEqual(cmd[0],"/usr/bin/open")
+        self.actions.append("open")
+        return "",""
 
     def add(self,host=HOST,pid=222,port="443"):
         item=block(len(self.items)+1,path=PATH,at=self.at)
@@ -171,8 +166,16 @@ class Service(unittest.TestCase):
         self.poll()
         self.kill.assert_not_called()
 
+    def test_local_service_policy_without_remote_ui(self):
+        self.cfg.update(dm=None,owner_details=False)
+        ident=self.add()
+        self.assertEqual(self.state(ident),"service_pending")
+        self.poll()
+        self.assertEqual(self.state(ident),"service_allowed")
+        self.assertEqual(self.actions,["add","reload","open"])
+        self.send.assert_not_called()
+
     def test_single_new_app_and_no_replay(self):
-        if not studio.WRITER.exists(): self.skipTest("pinned writer unavailable")
         ident=self.add()
         self.assertEqual(self.vote.call_args.args[1],"service_update")
         self.assertEqual(self.state(ident),"service_pending")
@@ -226,9 +229,9 @@ class Service(unittest.TestCase):
                 patch.dict(os.environ,LULUCTL_ACCESS_WINDOW=""),patch("subprocess.run") as launch, \
                 patch("decision.monitor_test",return_value=1) as probe:
             with self.assertRaises(Problem):
-                decision.request_access(self.cfg["decision"])
+                decision.request_access(None)
             launch.assert_not_called()
-            self.assertEqual(decision.request_access(dict(host="local-model")),1)
+            self.assertEqual(decision.request_access(self.cfg["decision"]),1)
             launch.assert_called_once()
             self.assertEqual(launch.call_args.args[0],["/usr/bin/open","-n","-W",str(package.parents[2]),
                 "--env","LULUCTL_ACCESS_WINDOW=1","--args","model","request-access"])
@@ -248,7 +251,6 @@ class Service(unittest.TestCase):
         self.send.assert_not_called()
 
     def test_second_service_during_grace_one_restart(self):
-        if not studio.WRITER.exists(): self.skipTest("pinned writer unavailable")
         ident=self.add()
         second=[]
         def during(delay):
@@ -382,7 +384,6 @@ class Service(unittest.TestCase):
         self.kill.assert_not_called()
 
     def test_ambiguous_filter_latches(self):
-        if not studio.WRITER.exists(): self.skipTest("pinned writer unavailable")
         ident=self.add()
         self.filter.return_value=False
         self.poll()

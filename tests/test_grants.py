@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from test_cli import CLI, block, snapshot
 from test_recovery import PATH, KEY, HOST, EXT, UID, archive
 sys.path.insert(0,CLI)
-import buttons, eligibility, events, recovery, review, routing, spool, studio, triage
+import slack_route, buttons, eligibility, events, recovery, review, routing, spool, studio, triage
 from common import digest, Problem
 sys.path.pop(0)
 
@@ -41,7 +41,8 @@ class Grant(unittest.TestCase):
         self.now = round(time.time()-2,6)
         self.file.write_bytes(first_contact(self.now))
         self.assertEqual(eligibility.baseline(eligibility.decode(self.file.read_bytes())),[])
-        self.cfg=triage.policy(True,True,"D123456789",True)
+        self.cfg=triage.policy(True,"D123456789",True)
+        self.enterContext(patch("slack_route.available",return_value=True))
         self.api=Mock()
         ack=dict(channel=self.cfg["dm"],ts="123.456",ok=True)
         self.api.chat_postMessage.return_value=ack
@@ -61,10 +62,9 @@ class Grant(unittest.TestCase):
                         (self.ident,record.app,self.now,self.now))
         self.db.execute("INSERT INTO routing VALUES(?,?,?,'sending',?,?)",
                         (self.ident,record.scope,record.target,self.now,self.now+86400))
-        self.db.execute("""INSERT INTO reviews(id,policy,apple,hermes,category,target,allows,blocks,dm,done)
-                        VALUES(?,?,'keep','keep','application','other',0,1,'sent',1)""",
+        self.db.execute("""INSERT INTO reviews(id,policy,apple,category,target,allows,blocks,dm,done)
+                        VALUES(?,?,'keep','application','other',0,1,'sent',1)""",
                         (self.ident,triage.fingerprint(self.cfg)))
-        self.enterContext(patch.dict(sys.modules,hermes_bootstrap=Mock()))
         self.enterContext(patch.object(triage,"STATE",self.root))
         self.enterContext(patch.object(studio,"ARCHIVE",self.file))
         self.enterContext(patch.object(review,"ARCHIVE",self.file))
@@ -103,8 +103,6 @@ class Grant(unittest.TestCase):
             recovery.poll(self.db,self.armed,time.time())
 
     def test_new_app_click_only_once_through_cli_and_real_fixture_writer(self):
-        if not studio.WRITER.exists():
-            self.skipTest("pinned writer unavailable")
         self.assertNotEqual(os.getuid(),0)
         item=self.offer()
         self.assertEqual(item["action"],"luluctl_allow_v4")
@@ -112,24 +110,19 @@ class Grant(unittest.TestCase):
         self.assertNotIn(HOST,str(list(self.db.iterdump())))
         self.assertIsNone(recovery.active(self.db).get("grant"))
         actions=[]
-        def run(*cmd,**kw):
-            if cmd[0]=="/usr/bin/open":
-                actions.append("open")
-                return "",""
-            self.assertEqual(cmd[:4],("/usr/bin/sudo","-n",*studio.writer()))
-            if cmd[4]=="reload":
-                self.assertEqual(cmd[5:],("--force",))
-                actions.append("reload")
-                self.health.return_value=(112,(333,EXT))
-                return "respawned",""
-            self.assertEqual(cmd[4:],("add","--key",KEY,"--path",PATH,"--action","allow",
-                                       "--addr",HOST,"--port","443","--match","exact"))
+        def commit(job,after):
+            self.assertEqual((job["op"],job["items"]),("grant",[UID]))
             self.assertIn("재시작",self.api.chat_update.call_args.kwargs["text"])
             self.banner.assert_called_once()
-            actions.append("add")
-            result=subprocess.run([*studio.writer(),"--file",self.file,*cmd[4:]],
-                                  check=True,capture_output=True,text=True)
-            return result.stdout,""
+            self.assertEqual(studio.rule_writer.render(self.file.read_bytes(),job),after)
+            self.file.write_bytes(after)
+            actions.extend(["add","reload"])
+            self.health.return_value=(112,(333,EXT))
+        def run(*cmd,**kw):
+            self.assertEqual(cmd[0],"/usr/bin/open")
+            actions.append("open")
+            return "",""
+        self.enterContext(patch("studio.commit",side_effect=commit))
         self.apply.side_effect=REAL_APPLY
         with patch("studio.run",side_effect=run),patch("studio.time.sleep",side_effect=self.tick), \
              patch("studio.os.kill",side_effect=[None,ProcessLookupError()]), \
@@ -149,7 +142,6 @@ class Grant(unittest.TestCase):
         rules=eligibility.decode(self.file.read_bytes())
         self.assertEqual([(r["type"],r["action"]) for r in rules],[(4,0),(3,1)])
         self.assertEqual(rules[0]["uuid"],UID)
-        self.assertEqual(len(list(self.root.glob("*.bak-*"))),1)
 
     def test_no_automatic_new_grants_or_substituted_actions(self):
         row=routing.lookup(self.db,self.ident)
@@ -384,23 +376,18 @@ class Grant(unittest.TestCase):
             self.assertNotIn("20초",card["text"])
             self.assertFalse(triage.dispatch(self.db,self.cfg))
             self.assertNotIn(control["value"],str(list(self.db.iterdump())))
-            def evaluate(engine,data,incident=None):
-                if incident:
-                    self.assertIn("kind=editor",data)
-                    self.assertNotIn(HOST,data)
-                    self.assertNotIn(PATH,data)
-                    triage._explanations[incident]="연결에 문제가 있는지 확인하세요."
-                return "verify"
-            with patch("triage.inspect_rules",return_value=(0,1)),patch("triage.evaluate",side_effect=evaluate), patch("discovery.on_device",return_value="editor"):
+            with patch("triage.inspect_rules",return_value=(0,1)),patch("triage.evaluate",return_value="verify") as model, patch("discovery.on_device",return_value="editor"):
                 triage.process(self.db,self.cfg,triage.take(self.db,self.cfg))
+            self.assertNotIn(HOST,str(model.call_args))
+            self.assertNotIn(PATH,str(model.call_args))
             buttons.refresh_ready(self.db)
             buttons.refresh_ready(self.db)
             self.api.chat_postMessage.assert_called_once()
             self.api.chat_update.assert_called_once()
             update=self.api.chat_update.call_args.kwargs
-            self.assertIn("연결에 문제가",update["text"])
+            self.assertIn("필수 기능",update["text"])
             self.assertIn("문서 편집 (Mac에서 추정)",update["text"])
-            self.assertLess(update["text"].index("Hermes 분석"),update["text"].index("회 차단"))
+            self.assertLess(update["text"].index("연결 분석"),update["text"].index("회 차단"))
             self.assertEqual(update["ts"],"123.456")
             self.assertEqual(update["blocks"][2]["elements"][0],control)
             self.assertEqual(routing.lookup(self.db,self.ident)["state"],"question")
@@ -441,7 +428,7 @@ class Grant(unittest.TestCase):
 
     def test_halogen_owner_restore_without_conversational_agent(self):
         self.cfg["decision"]=dict(provider="halogen",host="127.0.0.1",port=8731,model="auto")
-        self.db.execute("UPDATE reviews SET policy=?,hermes='off'", (triage.fingerprint(self.cfg),))
+        self.db.execute("UPDATE reviews SET policy=?", (triage.fingerprint(self.cfg),))
         self.file.write_bytes(archive(self.now))
         permits=eligibility.baseline(eligibility.decode(self.file.read_bytes()))
         self.db.execute("UPDATE repair_config SET permits=?",(json.dumps(permits),))

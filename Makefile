@@ -9,7 +9,7 @@ luluctl: $(wildcard src/*.py)
 test: luluctl
 	$(PYTHON) -B -m unittest discover -s tests -v
 
-build/launcher: macos/main.swift macos/Review.swift macos/Monitor.swift
+build/launcher: macos/main.swift macos/Review.swift macos/Monitor.swift macos/Credentials.swift
 	mkdir -p build
 	swiftc $^ -o $@
 

@@ -47,7 +47,7 @@ def card(row, info, key, test=False, report=None, offer=None):
         return dict(type="button",text=dict(type="plain_text",text=title),
                     action_id="luluctl_"+action+("_v4" if action=="allow" else "_v2" if action in ("keep","investigate") else "_v3"),value=key)
     if offer and not report and row["done"]==0:
-        lines.append("Hermes 검토 중 · 기다리지 않고 선택할 수 있습니다.")
+        lines.append("로컬 검토 중 · 기다리지 않고 선택할 수 있습니다.")
     if not test and not offer and info.get("locked"):
         lines.append("*허용 일시 중지* · 이전 규칙 적용 결과를 확인해야 합니다. 앱을 다시 실행해도 잠금은 풀리지 않습니다.")
     controls=[button("keep","계속 차단 · 다시 묻지 않기")]
@@ -72,7 +72,7 @@ def card(row, info, key, test=False, report=None, offer=None):
         elif info.get("verified"):
             lines.append("직접 설정한 차단입니다. 기존 규칙은 Slack에서 변경할 수 없습니다.")
         else:
-            lines.append("Slack 허용 대상이 아닙니다. 기능이 멈췄다면 이 메시지에 멈춘 작업을 답장해 주세요.")
+            lines.append("Slack 허용 대상이 아닙니다. CLI에서 사건 번호로 자세한 정보를 확인하세요.")
     controls.append(button("dismiss","이번만 닫기"))
     blocks = [dict(type="header",text=dict(type="plain_text",text=heading)),
               block_text("\n".join(lines)),dict(type="actions",elements=controls)]
@@ -83,19 +83,15 @@ def card(row, info, key, test=False, report=None, offer=None):
 
 
 def client(dm):
-    sys.path.insert(0,str(Path.home()/".hermes/hermes-agent"))
-    import hermes_bootstrap
-    from hermes_cli.env_loader import load_hermes_dotenv
-    load_hermes_dotenv()
-    from agent.secret_scope import get_secret
     from slack_sdk import WebClient
-    if dm != get_secret("SLACK_HOME_CHANNEL",""):
-        raise Problem("not_owner_channel")
-    api = WebClient(token=get_secret("SLACK_BOT_TOKEN",""),timeout=6,retry_handlers=[])
+    token=os.environ.get("LULUCTL_SLACK_BOT_TOKEN")
+    if not token or not dm or dm!=triage.settings()["dm"]:
+        raise Problem("slack_unconfigured")
+    api = WebClient(token=token,timeout=6,retry_handlers=[])
     conversation = api.conversations_info(channel=dm)["channel"]
     owner = conversation.get("user")
     if (not conversation.get("is_im") or conversation.get("id")!=dm or not owner
-            or owner not in get_secret("SLACK_ALLOWED_USERS","").split(",")):
+            or owner != os.environ.get("LULUCTL_SLACK_OWNER")):
         raise Problem("not_owner_dm")
     return api,owner
 
@@ -216,16 +212,19 @@ def analysis_facts(row,info):
     return facts+" "+context if context else facts
 
 
+def valid_diagnosis(facts):
+    from discovery import FIELDS
+    base=(r"diagnosis class=(system|application|runtime|other) target=(unverified|other) "
+          r"allows=\d{1,6} blocks=\d{1,6} attempts=\d{1,8} "
+          r"service=(logging|settings|development|repository|tunnel|ai_service|unconfirmed) rule=(confirmed|uncertain)")
+    extra="".join(f" {name}=("+"|".join(map(re.escape,values))+")" for name,values in FIELDS.items())
+    return bool(re.fullmatch(base+"(?:"+extra+")?",facts))
+
+
 def analyze(row,info):
-    if triage.settings().get("decision"):
-        return None
-    facts = analysis_facts(row,info)
-    if not facts:
-        return None
-    python=Path.home()/".hermes/hermes-agent/venv/bin/python"
-    response=triage.run([python,"-I","-B",Path(sys.argv[0]).absolute(),"_hermes",facts],"",55)
-    match=re.fullmatch(r"report=([가-힣0-9 .,!?()·]{10,260})",response)
-    return match[1] if match else None
+    if row.get("apple") in ("keep","verify","narrow"):
+        return triage.summary(row)
+    return None
 
 
 def show_on_mac(row):
@@ -457,9 +456,6 @@ def respond(db,cfg,item,api,owner):
 
 
 def handle(mode):
-    # Managed Hermes may relaunch Python once. Read the pipe only after that.
-    sys.path.insert(0,str(Path.home()/".hermes/hermes-agent"))
-    import hermes_bootstrap
     cfg=triage.settings()
     if not cfg.get("owner_details"):
         raise Problem("owner_details_disabled")
@@ -488,7 +484,7 @@ _pending={}
 
 
 def invoke(mode,ident,report,key):
-    python=Path.home()/".hermes/hermes-agent/venv/bin/python"
+    python=sys.executable
     return triage.run([python,"-I","-B",Path(sys.argv[0]).absolute(),mode],
                       json.dumps(dict(id=ident,report=report,key=key),ensure_ascii=False),24)
 
@@ -634,7 +630,7 @@ def check_retries(db,started,seen):
         row=routing.lookup(db,ident)
         if recovery.owner_offer(db,row,cfg,grant=True):
             # The isolated SDK process must validate the same original event itself.
-            python=Path.home()/".hermes/hermes-agent/venv/bin/python"
+            python=sys.executable
             if triage.run([python,"-I","-B",Path(sys.argv[0]).absolute(),"_recheck"],
                           json.dumps(dict(id=ident)),110)!="handled":
                 emit(error=True,issue="offer_recheck_unconfirmed")

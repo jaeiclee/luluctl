@@ -21,16 +21,22 @@ class Parser(argparse.ArgumentParser):
 
 def options():
     cli = Parser(prog="luluctl", description="Identify blocked apps, explain likely impact and review exact connections on macOS")
-    cli.add_argument("--version", action="version", version="luluctl 0.15.0")
-    cli.epilog = "Installed bundle also supports notifications enable and notifications status."
+    cli.add_argument("--version", action="version", version="luluctl 0.16.0")
+    cli.epilog = "Installed bundle also supports notifications enable, notifications status and credentials --help."
     commands = cli.add_subparsers(required=True, dest="command")
     commands.add_parser("doctor", aliases=["status"], help="check app, default archive and log access")
+    commands.add_parser("setup",help="check installation and optional routes offline")
+    mcp=commands.add_parser("mcp",help="serve local review tools over stdio")
+    mcp.add_argument("--details",action="store_true",help="expose filtered names and destinations to this MCP host")
+    auth=commands.add_parser("permissions",help="provision or revoke the bundled rule writer")
+    auth.add_argument("action",choices=["install","status","remove"])
     services=commands.add_parser("services",help="manage verified first-contact service grants on macOS")
     import homelab,preferences
     homelab.register(services)
     preferences.register(commands)
     packages=commands.add_parser("brew",help="verify and follow approved Homebrew/core path upgrades")
-    packages.add_argument("action",choices=["status","check","enable","off"])
+    packages.add_argument("action",choices=["status","check","enable","off","enroll"])
+    packages.add_argument("formula",nargs="?")
     monitor = commands.add_parser("monitor", help="installed desktop supervisor")
     mode = monitor.add_mutually_exclusive_group()
     mode.add_argument("--history", action="store_true", help="show local monitor transitions without starting it")
@@ -50,7 +56,6 @@ def options():
     target=setup.add_mutually_exclusive_group(required=True)
     target.add_argument("--host",help="loopback or private IPv4 address")
     target.add_argument("--endpoint",help="private model base URL including /v1")
-    target.add_argument("--profile",help="existing Hermes custom provider name")
     setup.add_argument("--port",type=int)
     setup.add_argument("--model",default="auto",help="exact model ID from the server inventory, or auto")
     repair = commands.add_parser("repair", help="manage existing-allow recovery on macOS")
@@ -59,8 +64,9 @@ def options():
     review_sub = review_cmd.add_subparsers(required=True, dest="action")
     config = review_sub.add_parser("configure", help="replace enabled routes, omit all flags to disable")
     config.add_argument("--apple", action="store_true")
-    config.add_argument("--hermes", action="store_true")
-    config.add_argument("--slack-dm", metavar="D…", help="opt in to sending assessments to one Hermes Slack DM")
+    config.add_argument("--slack-dm", metavar="D…", help="opt in to sending assessments to a verified Slack DM")
+    config.add_argument("--slack-mode",choices=("socket","relay"),default="socket")
+    review_sub.add_parser("slack-action",help="accept one verified Slack action via stdin in relay mode")
     config.add_argument("--owner-details", action="store_true", help="include app and public service details in owner DM")
     review_sub.add_parser("button-test",help="send one synthetic button card to the configured owner DM")
     review_sub.add_parser("list")
@@ -69,9 +75,10 @@ def options():
     show = review_sub.add_parser("show", help="check one incident locally")
     show.add_argument("id")
     show.add_argument("--names", action="store_true")
-    decide = review_sub.add_parser("decide", help="answer one pending question without granting access")
+    decide = review_sub.add_parser("decide", help="answer a question or preview an exact change")
     decide.add_argument("id")
-    decide.add_argument("answer", choices=("keep", "investigate", "dismiss"))
+    decide.add_argument("answer", choices=("keep", "investigate", "dismiss", "allow", "restore"))
+    decide.add_argument("--confirm",help="apply the preview bound to this decision token")
     check = review_sub.add_parser("test")
     check.add_argument("--send-test", action="store_true", help="send one synthetic review to configured DM")
     rules = commands.add_parser("rules", help="read default archive only")
@@ -202,13 +209,10 @@ def tail(args, db, fixture):
         if enqueue:
             import routing
             routing.expire(db)
-            policy=triage.settings()
-            if policy["hermes"] or policy.get("decision"):
-                # Overlap is durable. Avoid rechecking signatures for already consumed rows.
-                records = [r for r in records if not db.execute(
-                    "SELECT 1 FROM seen WHERE key=?", (r.key,)).fetchone()]
-                records = routing.confirm_manual(records)
-                group = routing.group
+            records = [r for r in records if not db.execute(
+                "SELECT 1 FROM seen WHERE key=?", (r.key,)).fetchone()]
+            records = routing.confirm_manual(records)
+            group = routing.group
         if health:
             health.phase = "commit"
         alerts, gap = spool.ingest(db, records, start, time.time(), enqueue, group)
@@ -330,13 +334,19 @@ def main():
         if len(sys.argv)==2 and sys.argv[1] in ("_blocks","_button","_refresh","_recheck"):
             import buttons
             return buttons.handle(sys.argv[1])
-        if len(sys.argv) == 3 and sys.argv[1] == "_hermes":
-            import hermes_review
-            return hermes_review.main()
         if sys.argv[1:]==["_model"]:
             import decision
             return decision.helper()
         args = options()
+        if args.command=="setup":
+            import setup_status
+            return setup_status.show()
+        if args.command=="mcp":
+            import mcp_stdio
+            return mcp_stdio.serve(args.details)
+        if args.command=="permissions":
+            import permissions
+            return permissions.command(args.action)
         if args.command=="check":
             import check
             return check.command(args)
@@ -354,7 +364,7 @@ def main():
             return services.command(args.action)
         if args.command=="brew":
             import brew
-            return brew.command(args.action)
+            return brew.command(args.action,args.formula)
         if args.command == "repair":
             import recovery
             return recovery.command(args.action)

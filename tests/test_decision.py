@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from test_cli import APP, CLI, block, snapshot
 sys.path.insert(0,CLI)
-import buttons, check, decision, events, notice, recovery, routing, spool, triage
+import slack_route, buttons, check, decision, events, notice, recovery, routing, spool, triage
 from common import Problem
 sys.path.pop(0)
 
@@ -34,11 +34,12 @@ class Decision(unittest.TestCase):
         self.db.executescript(recovery.TABLES)
         routing.install(self.db)
         self.model=dict(provider="halogen",host="127.0.0.1",port=8731,model="auto")
-        self.cfg=dict(triage.policy(True,True,"D123456789",True),decision=self.model)
+        self.cfg=dict(triage.policy(True,"D123456789",True),decision=self.model)
         self.enterContext(patch("triage.settings",return_value=self.cfg))
         self.enterContext(patch("triage.inspect_rules",return_value=(0,1)))
         self.enterContext(patch("decision.profile",return_value=("chat","verified")))
         self.agent=self.enterContext(patch("triage.evaluate",side_effect=AssertionError("unexpected model")))
+        self.enterContext(patch("slack_route.available",return_value=True))
         self.send=self.enterContext(patch("buttons.send",return_value="sent"))
         self.enterContext(patch("studio.apply",side_effect=AssertionError("writer reached")))
 
@@ -57,7 +58,7 @@ class Decision(unittest.TestCase):
         self.run_vote("record")
         self.assertTrue(triage.dispatch(self.db,self.cfg))
         self.send.assert_called_once()
-        self.assertEqual(routing.lookup(self.db,ident)["hermes"],"off")
+        self.assertEqual(routing.lookup(self.db,ident)["apple"],"off")
         self.assertEqual(tuple(self.db.execute("SELECT signal,outcome FROM decisions").fetchone()),("mixed","notify"))
         self.agent.assert_not_called()
 
@@ -240,7 +241,8 @@ class Decision(unittest.TestCase):
         self.assertFalse(recovery.reserve(self.db,plan,"new",None,time.time()))
 
     def test_helper_timeout_stops_after_one_attempt_and_drops_private_output(self):
-        cfg=dict(self.model,host="local-model")
+        cfg=self.model
+        self.enterContext(patch("sys.argv",["cli.pyz"]))
         slow=subprocess.TimeoutExpired(["fake"],5,output=b"PRIVATE_TEST\nstage credentials\n")
         trace={}
         with patch("decision.subprocess.run",side_effect=slow) as run:
@@ -252,7 +254,8 @@ class Decision(unittest.TestCase):
         self.assertEqual(json.loads(run.call_args.kwargs["input"]),["package",False,"runtime","verified"])
 
     def test_auth_failure_does_not_retry_or_log_raw_errors(self):
-        cfg=dict(self.model,host="local-model")
+        cfg=self.model
+        self.enterContext(patch("sys.argv",["cli.pyz"]))
         r=subprocess.CompletedProcess([],2,b"stage inventory\nfailure model_auth\n")
         trace={}
         with patch("decision.subprocess.run",return_value=r) as run:
@@ -276,7 +279,7 @@ class Decision(unittest.TestCase):
         self.agent.assert_not_called()
 
     def test_numeric_registry_hint_stays_out_of_rule_selection(self):
-        path=str(Path.home()/".hermes/node/bin/node")
+        path=str(Path.home()/".local/bin/node")
         e=entry(kind=0,path=path,peer="1.1.1.1")
         ident,=self.add(e)
         row=routing.lookup(self.db,ident)
@@ -293,7 +296,7 @@ class Decision(unittest.TestCase):
         self.assertEqual(self.db.execute("select signal from decisions").fetchone()[0],"numeric")
         self.assertEqual(info["services"],[])
         card=buttons.card(row,info,"a"*32)
-        self.assertIn("Hermes용 Node.js",card["text"])
+        self.assertIn("Node.js",card["text"])
         self.assertIn("npm 패키지",card["text"])
         self.assertNotIn(path,card["text"])
         self.assertNotIn("luluctl_allow",str(card))

@@ -189,7 +189,7 @@ def select(raw, ev, key, armed, now, *, grant=False, local=False):
     target = hits[0]
     uid = target["uuid"]
     if grant:
-        # The pinned tool may extend an item's paths. Refuse before writing
+        # Check the existing paths before writing. Refuse the change
         # unless it will append just one rule to the existing array.
         arch = plistlib.loads(raw)
         objects = arch["$objects"]
@@ -214,7 +214,7 @@ def select(raw, ev, key, armed, now, *, grant=False, local=False):
 
 
 def check_delta(before, after, uid):
-    """The pinned writer appends a single NSNumber and changes one UID."""
+    """The bundled writer appends a single NSNumber and changes one UID."""
     left, right = plistlib.loads(before), plistlib.loads(after)
     objects = left["$objects"]
     matches = [r for r in objects if isinstance(r, dict) and isinstance(r.get("uuid"), plistlib.UID)

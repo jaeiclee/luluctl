@@ -101,16 +101,14 @@ class TestEligibility(unittest.TestCase):
             e.endpoint(HOST+":8080")
 
     def test_isolated_writer_delta(self):
-        if not studio.WRITER.exists():
-            self.skipTest("No local adapter")
-        studio.writer()
         with tempfile.TemporaryDirectory() as folder:
             temp = Path(folder) / "fixture.plist"
             temp.write_bytes(self.raw)
             # Run only against the temporary fixture, as the ordinary user.
             self.assertNotEqual(os.getuid(), 0)
-            subprocess.run([*studio.writer(), "--file", temp, "disable", "--key", KEY, "--uuid", UID],
-                           check=True, capture_output=True)
+            job,after=studio.prepare(self.raw,(120,EXT),"restore",[UID])
+            temp.write_bytes(studio.rule_writer.render(self.raw,job))
+            self.assertEqual(temp.read_bytes(),after)
             e.check_delta(self.raw, temp.read_bytes(), UID)
             self.assertEqual([r.get("isDisabled") for r in e.decode(temp.read_bytes())], [None, 1])
             with self.assertRaises(Problem):
@@ -140,7 +138,7 @@ class TestCoordinator(unittest.TestCase):
         self.db.execute("INSERT INTO routing(id,state) VALUES(?,'candidate')",(ID,))
         self.now = round(time.time(), 6)
         self.raw = archive(self.now)
-        self.cfg = dict(apple=True, hermes=True, dm="D123456789")
+        self.cfg = dict(apple=True, dm="D123456789")
         self.db.execute("UPDATE repair_config SET armed=?,permits=?",
                         (self.now-5, json.dumps(e.baseline(e.decode(self.raw)))))
         self.armed = recovery.active(self.db)
@@ -192,7 +190,7 @@ class TestCoordinator(unittest.TestCase):
         self.cfg["owner_details"]=True
         self.db.execute(buttons.SCHEMA)
         self.db.execute("INSERT INTO incidents(id,first,app,total,status) VALUES(?,?,?,1,'dm')",(ID,self.now,"app"))
-        self.db.execute("INSERT INTO reviews(id,policy,dm,done,target,apple,hermes) VALUES(?,?,'sent',1,'other','keep','verify')",
+        self.db.execute("INSERT INTO reviews(id,policy,dm,done,target,apple) VALUES(?,?,'sent',1,'other','keep')",
                         (ID,triage.fingerprint(self.cfg)))
         self.db.execute("UPDATE routing SET state='requested'")
         self.db.execute("INSERT INTO buttons VALUES('k',?,'u','t',?,'restore',0)",(ID,self.now+300))
@@ -243,12 +241,13 @@ class TestCoordinator(unittest.TestCase):
         self.db.execute("INSERT INTO incidents(id,app,first,last,total,status) VALUES(?,?,?,?,1,'reviewing')",
                         (incident,event.app,event.at,event.at))
         self.db.execute("INSERT INTO routing(id,state) VALUES(?,'candidate')",(incident,))
-        self.db.execute("""INSERT INTO reviews(id,policy,apple,hermes,target,dm,done)
-                        VALUES(?,?,'keep','verify','other','waiting',1)""",(incident,triage.fingerprint(self.cfg)))
+        self.db.execute("""INSERT INTO reviews(id,policy,apple,target,dm,done)
+                        VALUES(?,?,'keep','other','waiting',1)""",(incident,triage.fingerprint(self.cfg)))
         with patch("events.snapshot",return_value=data), patch("studio.identity",return_value=KEY), \
                 patch.object(Path,"read_bytes",return_value=self.raw):
             recovery.poll(self.db,self.armed,self.now)
             self.apply.assert_not_called()
+            self.db.execute("INSERT INTO decisions VALUES(?, 'functional','model','notify','candidate',0)",(incident,))
             self.db.execute("UPDATE reviews SET apple='verify'")
             recovery.poll(self.db,self.armed,self.now)
             self.apply.assert_called_once()
@@ -269,23 +268,14 @@ class TestApplyBoundary(unittest.TestCase):
                 if cmd[0] == "/usr/bin/open":
                     actions.append("restore-ui")
                     return "", ""
-                self.assertEqual(cmd[:4], ("/usr/bin/sudo", "-n", "/usr/bin/python3", str(studio.WRITER)))
-                if cmd[4] == "disable":
-                    self.assertEqual(cmd[5:], ("--key",KEY,"--uuid",UID))
-                    actions.append("disable")
-                    data = plistlib.loads(temp.read_bytes())
-                    objects = data["$objects"]
-                    target = next(r for r in objects if isinstance(r,dict) and "uuid" in r
-                                  and objects[int(r["uuid"])] == UID)
-                    target["isDisabled"] = plistlib.UID(len(objects))
-                    objects.append(1)
-                    temp.write_bytes(plistlib.dumps(data,fmt=plistlib.FMT_BINARY))
-                    return "disabled uuid="+UID, ""
-                self.assertEqual(cmd[4:], ("reload","--force"))
-                actions.append("one-restart")
-                return "respawned", ""
+                raise AssertionError("unexpected system command")
+            def commit(job,after):
+                self.assertEqual((job["op"],job["items"]),("restore",[UID]))
+                self.assertEqual(studio.rule_writer.render(temp.read_bytes(),job),after)
+                temp.write_bytes(after)
+                actions.extend(["disable","one-restart"])
             with patch.object(studio, "ARCHIVE", temp), patch.object(studio, "run", side_effect=execute), \
-                    patch.object(studio, "writer", return_value=["/usr/bin/python3",str(studio.WRITER)]), \
+                    patch.object(studio, "commit", side_effect=commit), \
                     patch.object(studio, "identity", return_value=KEY), patch.object(studio, "guard"), \
                     patch.object(studio, "recheck", return_value=(111,(222,EXT),raw)), \
                     patch.object(studio, "health", return_value=(112,(223,EXT))), \

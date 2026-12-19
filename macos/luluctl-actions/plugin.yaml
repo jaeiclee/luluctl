@@ -1,4 +1,0 @@
-name: luluctl-actions
-version: 1.0.0
-description: Route Hermes owner DM decisions to the installed luluctl CLI.
-entrypoint: __init__.py

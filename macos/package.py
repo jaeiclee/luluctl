@@ -30,20 +30,18 @@ def build():
         sys.exit("Use Python 3.11 or newer")
     root = PRODUCT / "Contents"
     resources = root / "Resources"
+    if PRODUCT.exists():
+        shutil.rmtree(PRODUCT)
     resources.mkdir(parents=True, exist_ok=True)
     (root / "MacOS").mkdir(exist_ok=True)
     shutil.copyfile("luluctl", resources / "cli.pyz")
-    for name in ("plugin.yaml","__init__.py"):
-        (resources/"luluctl-actions").mkdir(exist_ok=True)
-        shutil.copyfile(Path("macos/luluctl-actions")/name,resources/"luluctl-actions"/name)
-    shutil.copyfile("macos/luluctl/SKILL.md", resources / "SKILL.md")
     shutil.copyfile("LICENSE", resources / "LICENSE")
     shutil.copyfile("build/AppIcon.icns", resources / "AppIcon.icns")
     shutil.copy("build/launcher", root / "MacOS/luluctl")
     info = dict(CFBundleName="luluctl", CFBundleDisplayName="luluctl",
                 CFBundleIdentifier=BUNDLE, CFBundleExecutable="luluctl",
                 CFBundlePackageType="APPL", CFBundleIconFile="AppIcon.icns",
-                CFBundleShortVersionString="0.15.0", CFBundleVersion="35",
+                CFBundleShortVersionString="0.16.0", CFBundleVersion="36",
                 NSLocalNetworkUsageDescription="설정한 로컬 판단 모델에 연결해 차단된 서비스의 용도를 검토합니다.",
                 LSUIElement=True, CLIInterpreter=sys.executable)
     (root / "Info.plist").write_bytes(plistlib.dumps(info))

@@ -2,9 +2,6 @@
 from dataclasses import replace
 import hashlib
 import os
-from pathlib import Path
-import plistlib
-import tempfile
 import time
 
 import brew_apply
@@ -36,7 +33,7 @@ def command(action):
         policy.install(db)
         if action=="enable":
             cfg=recovery.verified_config()
-            require(cfg.get("owner_details") and cfg.get("decision"),"requires_model_and_owner")
+            require(cfg.get("decision"),"requires_model")
             decision.validate(cfg["decision"])
             studio.health()
             studio.privileges()
@@ -54,29 +51,22 @@ def command(action):
         return 0
 
 
-def stage(raw,matches):
-    steps=[]
-    checks=[]
-    start=len(plistlib.loads(raw)["$objects"])
-    last=raw
+def stage(raw,matches,ext):
     require(0<len(matches)<=8,"service_batch_size")
-    with tempfile.TemporaryDirectory() as folder:
-        target=Path(folder)/"rules.plist"
-        target.write_bytes(raw)
-        for match in matches:
-            plan=match.plan
-            require(plan.before==hashlib.sha256(raw).hexdigest(),"changed_archive")
-            studio.grant_preflight(plan)
-            args=studio.grant_args(plan)
-            out,_=studio.run(*studio.writer(),"--file",str(target),*args)
-            require("OK:" in out,"writer_refused")
-            current=target.read_bytes()
-            eligibility.check_append(last,current,replace(plan,before=hashlib.sha256(last).hexdigest()),
-                                     local_path=bool(match.binding and plan.key==plan.evidence.path))
-            steps.append(args)
-            checks.append(brew_apply.normalized(current,start))
-            last=current
-    return steps,start,checks
+    last=raw
+    ids=[]
+    for match in matches:
+        plan=match.plan
+        require(plan.before==hashlib.sha256(raw).hexdigest(),"changed_archive")
+        studio.grant_preflight(plan)
+        ids.append(plan.uid)
+        job,current=studio.prepare(raw,ext,"grant",ids.copy())
+        # Check each individual append against the previous prefix of this job.
+        last=studio.rule_writer.render(raw,dict(job,items=ids[:-1])) if len(ids)>1 else raw
+        eligibility.check_append(last,current,replace(plan,before=hashlib.sha256(last).hexdigest()),
+                                 local_path=bool(match.binding and plan.key==plan.evidence.path))
+    verify(raw,current,matches)
+    return job,current
 
 
 def verify(before,after,matches):
@@ -152,7 +142,7 @@ def poll(db,armed,now,cfg):
     start=policy.since(db)
     token=digest("service:"+rows[0]["id"])
     with spool.transaction(db):
-        if not (start and cfg.get("decision") and cfg.get("owner_details") and
+        if not (start and cfg.get("decision") and
                 recovery.active(db)==armed and brew_apply.free(db,now)):
             for row in rows:
                 finish(db,row["id"],"guard")
@@ -227,8 +217,8 @@ def poll(db,armed,now,cfg):
         batch=recheck(db,rows,cfg,armed,start,expected,raw)
         require(batch,"no_verified_services")
         matches=list(batch.values())
-        steps,base,checks=stage(raw,matches)
-        _,started=brew_apply.commit_batch(raw,expected,live,mark,steps,base,checks,unchanged,
+        job,after=stage(raw,matches,expected[1])
+        _,started=brew_apply.commit_batch(raw,expected,live,mark,job,after,unchanged,
                                          lambda a,b:verify(a,b,matches))
         require(started,"filter_unconfirmed")
         result="allowed"

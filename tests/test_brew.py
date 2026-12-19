@@ -117,19 +117,18 @@ class Upgrade(unittest.TestCase):
             bottle.verify(self.new.parents[1],[self.new],meta)
 
     def prepare(self):
-        if not studio.WRITER.exists():
-            self.skipTest("requires pinned pinned writer")
         self.real=studio.run
-        self.writer=studio.writer()
+        self.enterContext(patch.object(studio.rule_writer,"CELLAR",bottle.CELLAR))
         # No real command in the migration may use sudo, open, or kill.
         review.ARCHIVE.write_bytes(plistlib.dumps({"$archiver":"NSKeyedArchiver",
             "$objects":["$null",{"NS.keys":[],"NS.objects":[]}],
             "$top":{"root":plistlib.UID(1)}},fmt=plistlib.FMT_BINARY))
         self.opt.unlink()
         self.opt.symlink_to(self.old.parents[1])
-        for action,host,port in (("allow","*","*"),("block","ads.example.org","443")):
-            self.real(*self.writer,"--file",str(review.ARCHIVE),"add","--key",str(self.old),
-                      "--path",str(self.old),"--action",action,"--addr",host,"--port",port)
+        archive=studio.rule_writer.Archive(review.ARCHIVE.read_bytes(),time.time(),"0"*32)
+        for action,host,port in ((1,"*","*"),(0,"ads.example.org","443")):
+            archive.add(str(self.old),str(self.old),host,port,action)
+        review.ARCHIVE.write_bytes(plistlib.dumps(archive.data,fmt=plistlib.FMT_BINARY))
         registry,skipped=brew.enroll(eligibility.decode(review.ARCHIVE.read_bytes()),self.history)
         self.assertFalse(skipped)
         self.db.execute("UPDATE brew_settings SET enabled=1,enrolled=?,registry=?",(self.start,json.dumps(registry)))
@@ -137,17 +136,15 @@ class Upgrade(unittest.TestCase):
         self.opt.symlink_to(self.new.parents[1])
         self.restarts=0
         self.started=self.enterContext(patch("brew_apply.filter_started",return_value=True))
+        def commit(job,after):
+            self.assertEqual(job["op"],"migrate")
+            self.assertEqual(studio.rule_writer.render(review.ARCHIVE.read_bytes(),job),after)
+            review.ARCHIVE.write_bytes(after)
+            self.restarts+=1
         def run(*args,**kw):
-            if args[0]=="/usr/bin/open":return "",""
-            if args[0]=="/usr/bin/sudo":
-                if "-l" in args:return "",""
-                if "reload" in args:
-                    self.restarts+=1
-                    return "respawned",""
-                self.assertEqual(args[4],"add" if "add" in args else "disable")
-                return self.real(*self.writer,"--file",str(review.ARCHIVE),*args[4:])
-            self.assertIn("--file",args)
-            return self.real(*args)
+            self.assertEqual(args[0],"/usr/bin/open")
+            return "",""
+        self.enterContext(patch("studio.commit",side_effect=commit))
         self.enterContext(patch("studio.run",side_effect=run))
         self.enterContext(patch("studio.health",side_effect=lambda:(101+self.restarts,(201+self.restarts,"filter"))))
         self.enterContext(patch("studio.process",return_value=(201,"filter")))
@@ -157,7 +154,7 @@ class Upgrade(unittest.TestCase):
         self.enterContext(patch("time.sleep"))
         self.enterContext(patch("bottle.catalog",return_value={self.name:{}}))
         self.enterContext(patch("bottle.verify",return_value={self.new:hashlib.sha256(b"new").hexdigest()}))
-        self.enterContext(patch("triage.settings",return_value=triage.policy(True,True,"D123456789",True)))
+        self.enterContext(patch("triage.settings",return_value=triage.policy(True,"D123456789",True)))
         self.send=self.enterContext(patch("triage.send",return_value="sent"))
         self.post=self.enterContext(patch("desktop.submit",return_value="native"))
 

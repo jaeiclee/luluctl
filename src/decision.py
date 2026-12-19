@@ -61,10 +61,6 @@ def config_path():
     return triage.STATE / "model.json"
 
 
-def profile_host(host):
-    return isinstance(host,str) and bool(re.fullmatch(r"[a-z][a-z0-9_-]{0,47}",host))
-
-
 def remote(cfg,model):
     selected=cfg.get("model","auto")
     return model in MODELS if selected=="auto" else model==selected and valid_model(model)
@@ -81,14 +77,13 @@ def validate(cfg):
             or cfg["provider"]!="halogen" or not valid_model(cfg["model"]) or type(cfg.get("tls",False)) is not bool
             or type(cfg["port"]) is not int or not 1 <= cfg["port"] <= 65535):
         raise Problem("invalid_model_config")
-    if not profile_host(cfg["host"]):
-        try:
-            ip = ipaddress.IPv4Address(cfg["host"])
-        except ValueError:
-            raise Problem("invalid_model_host") from None
-        if str(ip)!=cfg["host"] or not (ip.is_loopback or any(ip in ipaddress.ip_network(net)
-                for net in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"))):
-            raise Problem("invalid_model_host")
+    try:
+        ip = ipaddress.IPv4Address(cfg["host"])
+    except ValueError:
+        raise Problem("invalid_model_host") from None
+    if str(ip)!=cfg["host"] or not (ip.is_loopback or any(ip in ipaddress.ip_network(net)
+            for net in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"))):
+        raise Problem("invalid_model_host")
     return cfg
 
 
@@ -107,23 +102,8 @@ def settings():
 
 
 def access(cfg):
-    if not profile_host(cfg["host"]):
-        return cfg["host"],cfg["port"],os.environ.get("LULUCTL_MODEL_KEY","")
-    # Use the existing credential reference only for its configured LAN server.
-    from hermes_cli.env_loader import load_hermes_dotenv
-    from hermes_cli.config import load_config_readonly
-    from agent.secret_scope import get_secret
-    load_hermes_dotenv()
-    profile=load_config_readonly()["providers"][cfg["host"]]
-    url=urlsplit(profile["base_url"])
-    if (profile["key_env"]!="HERMES_CUSTOM_"+cfg["host"].upper().replace("-","_")+"_API_KEY" or url.scheme!="http" or
-            url.path.rstrip("/")!="/v1" or url.username or url.query or url.fragment):
-        raise Problem("invalid_model_profile")
-    validate(dict(cfg,host=url.hostname,port=url.port))
-    key=get_secret(profile["key_env"],"")
-    if not key or profile_host(url.hostname):
-        raise Problem("model_credentials_unavailable")
-    return url.hostname,url.port,key
+    validate(cfg)
+    return cfg["host"],cfg["port"],os.environ.get("LULUCTL_MODEL_KEY","")
 
 
 def request(host,port,key,route,payload=None,*,tls=False):
@@ -211,33 +191,16 @@ def error_code(exc):
 
 
 def helper():
-    # Credentials stay in this one-shot process. Syncing Hermes dependencies
-    # here can re-exec Python and consume the whole classification deadline.
-    os.environ["HERMES_DISABLE_LAZY_INSTALLS"]="1"
     probe=False
-    root=Path.home()/".hermes/hermes-agent"
-    sys.path.insert(0,str(root))
     try:
-        # Select Hermes' committed interpreter before any dependency imports.
-        # Only the original venv launcher can switch, never the store child.
-        if Path(sys.executable)==root/"venv/bin/python":
-            from hermes_cli._launchers import resolve_store_python
-            python=resolve_store_python(root,publication=True)
-            if python and not python.samefile(sys.executable):
-                if not python.resolve(strict=True).is_relative_to(Path.home()/".hermes/tools"):
-                    raise Problem("model_helper")
-                os.execv(python,[str(python),"-I","-B",sys.argv[0],"_model"])
-        import hermes_bootstrap
         cfg=settings()
         fields=json.loads(sys.stdin.read(1024))
-        if fields[:1] in (["inventory"],["inventory-status"],["discover"],["discover"]):
+        if fields[:1] in (["inventory"],["inventory-status"],["discover"]):
             return homelab.helper(fields)
         if not cfg:
             raise Problem("model_off")
         if fields[:1] in (["byok"],["byok-test"]):
             return byok.helper(fields)
-        if not profile_host(cfg["host"]):
-            raise Problem("invalid_model_profile")
         if fields==["request-access"]:
             import network_path
             host,port,_=access(cfg)
@@ -263,7 +226,7 @@ def helper():
 
 
 def isolated(cfg,facts,stage):
-    python=Path.home()/".hermes/hermes-agent/venv/bin/python"
+    python=sys.executable
     cmd=[python,"-I","-B",Path(sys.argv[0]).absolute(),"_model"]
     def progress(output):
         for line in output.splitlines():
@@ -300,7 +263,7 @@ def decide(cfg,signal,repeated,category="other",signature="unknown",*,trace=None
         phase=value
     issue=""
     try:
-        if profile_host(cfg["host"]):
+        if Path(sys.argv[0]).name=="cli.pyz":
             result=isolated(cfg,facts+("monitor-test",) if probe else facts,stage)
         else:
             result=infer(cfg,*facts,stage=stage)
@@ -418,9 +381,10 @@ def request_access(cfg):
     """Ask macOS for access from the installed app, never from an exempt terminal."""
     import recovery
     recovery.installed()
-    if not cfg or not profile_host(cfg.get("host")):
-        raise Problem("requires_model_profile")
-    python=Path.home()/".hermes/hermes-agent/venv/bin/python"
+    if not cfg:
+        raise Problem("model_off")
+    validate(cfg)
+    python=sys.executable
     package=Path(sys.argv[0]).absolute()
     # LaunchServices starts the installed application in its own GUI context.
     if os.environ.get("LULUCTL_ACCESS_WINDOW")!="1":
@@ -441,20 +405,13 @@ def command(args):
         if args.port is not None and not args.host:
             raise Problem("port_requires_host")
         cfg=dict(provider="halogen",model=args.model,host=args.host,port=args.port if args.port is not None else 8731)
-        if args.profile:
-            if not profile_host(args.profile):
-                raise Problem("invalid_model_profile")
-            cfg["host"]=args.profile
-        else:
-            if args.endpoint:
-                url=urlsplit(args.endpoint)
-                if (url.scheme not in ("http","https") or url.username is not None or
-                        url.path.rstrip("/")!="/v1" or url.query or url.fragment):
-                    raise Problem("invalid_model_endpoint")
-                cfg.update(host=url.hostname,port=url.port if url.port is not None else
-                           (443 if url.scheme=="https" else 80),tls=url.scheme=="https")
-            if profile_host(cfg["host"]):
-                raise Problem("invalid_model_host")
+        if args.endpoint:
+            url=urlsplit(args.endpoint)
+            if (url.scheme not in ("http","https") or url.username is not None or
+                    url.path.rstrip("/")!="/v1" or url.query or url.fragment):
+                raise Problem("invalid_model_endpoint")
+            cfg.update(host=url.hostname,port=url.port if url.port is not None else
+                       (443 if url.scheme=="https" else 80),tls=url.scheme=="https")
         validate(cfg)
         path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
         st=path.parent.lstat()

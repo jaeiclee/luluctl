@@ -53,7 +53,6 @@ def active(db):
 
 def verified_config():
     cfg = triage.settings()
-    require(cfg["apple"] and cfg["hermes"] and cfg["dm"], "requires_reviews_and_dm")
     return cfg
 
 
@@ -79,7 +78,6 @@ def command(action):
             studio.health()
             studio.privileges()
             permits = baseline(decode(review.ARCHIVE.read_bytes()))
-            require(permits, "no_eligible_prior_rules")
             emit(kind="preflight", eligible_baseline=len(permits), cooldown_seconds=COOLDOWN,
                  warning_seconds=GRACE, restart_gap_seconds=RESTART_GAP)
             if action == "arm":
@@ -216,21 +214,34 @@ def other_restart(db,ident,now):
       AND b.decision IN ('allow','restore_now','restore') LIMIT 1""",(ident,now)).fetchone())
 
 
-def reserve(db, plan, incident, armed, now):
+def reserve(db, plan, incident, armed, now, *, local=False):
     with spool.transaction(db):
         if restart_wait(db,now) or active(db) != armed or db.execute("""SELECT 1 FROM repairs WHERE ref=? OR created>?
              OR state IN ('announcing','applying','observing','failed','blocked_again')""",
              (plan.ref, now if plan.grant else now-COOLDOWN)).fetchone():
             return False
-        if plan.grant and not db.execute("""SELECT 1 FROM buttons WHERE incident=?
-                AND decision='allow' AND updated=0 AND expires>?""", (incident,now)).fetchone():
-            return False
-        if not db.execute("""UPDATE routing SET state='recovery',changed=?
-                          WHERE id=? AND ((?=0 AND state='candidate') OR (state='requested' AND EXISTS (
-                          SELECT 1 FROM owner_requests WHERE incident=? AND state='requested'
-                          AND proof=? AND deadline>?)))""",
-                          (now,incident,plan.grant,incident,proof(plan),now)).rowcount:
-            return False
+        if local:
+            if (other_restart(db,incident,now) or db.execute(
+                    "SELECT 1 FROM buttons WHERE incident=? AND decision IS NOT NULL AND updated=0",
+                    (incident,)).fetchone()):
+                return False
+            if not db.execute("""UPDATE routing SET state='recovery',changed=?
+                    WHERE id=? AND state='question' AND lane='other' AND answer_deadline>?
+                    AND NOT EXISTS (SELECT 1 FROM remembered m WHERE m.scope=routing.scope)""",
+                    (now,incident,now)).rowcount:
+                return False
+            db.execute("UPDATE owner_requests SET state='closed' WHERE incident=?",(incident,))
+            db.execute("UPDATE buttons SET updated=1 WHERE incident=?",(incident,))
+        else:
+            if plan.grant and not db.execute("""SELECT 1 FROM buttons WHERE incident=?
+                    AND decision='allow' AND updated=0 AND expires>?""", (incident,now)).fetchone():
+                return False
+            if not db.execute("""UPDATE routing SET state='recovery',changed=?
+                              WHERE id=? AND ((?=0 AND state='candidate') OR (state='requested' AND EXISTS (
+                              SELECT 1 FROM owner_requests WHERE incident=? AND state='requested'
+                              AND proof=? AND deadline>?)))""",
+                              (now,incident,plan.grant,incident,proof(plan),now)).rowcount:
+                return False
         db.execute("UPDATE incidents SET status='recovery' WHERE id=?", (incident,))
         db.execute("UPDATE reviews SET dm='warning' WHERE id=?", (incident,))
         db.execute("INSERT INTO repairs VALUES(?,?,?,'announcing','pending')",
@@ -238,10 +249,10 @@ def reserve(db, plan, incident, armed, now):
         return True
 
 
-def execute(db, plan, incident, armed, cfg, *, direct=False):
+def execute(db, plan, incident, armed, cfg, *, direct=False, local=False):
     if not direct:
         studio.recheck(plan, armed)
-    if not reserve(db, plan, incident, armed, time.time()):
+    if not reserve(db, plan, incident, armed, time.time(),local=local):
         return
     def live():
         return (active(db) == armed and triage.settings() == cfg
@@ -258,8 +269,8 @@ def execute(db, plan, incident, armed, cfg, *, direct=False):
         # A direct request is queued only after the in-place warning is acknowledged.
         warning = ("Slack에서 승인한 규칙 적용으로 지금 LuLu 재시작" if direct
                    else f"기존 허용과 충돌. {GRACE}초 뒤 LuLu 재시작")
-        if (live() and (direct or triage.send(cfg["dm"], notice) == "sent")
-                and desktop.submit(digest("warn"+incident),f"{title[:24]} · {warning}") == "native"):
+        if live() and (local or ((direct or not cfg["dm"] or triage.send(cfg["dm"], notice) == "sent")
+                and desktop.submit(digest("warn"+incident),f"{title[:24]} · {warning}") == "native")):
             result = "cancelled"
             if not direct:
                 time.sleep(GRACE)
@@ -277,11 +288,18 @@ def execute(db, plan, incident, armed, cfg, *, direct=False):
     except Exception:
         if result not in ("notice_failed", "cancelled"):
             result = "failed"
+    if local:
+        with spool.transaction(db):
+            save(result,"cli")
+            db.execute("UPDATE routing SET state=?,changed=? WHERE id=?",(result,time.time(),incident))
+            db.execute("UPDATE incidents SET status='answered' WHERE id=?",(incident,))
+            db.execute("UPDATE reviews SET dm='cli' WHERE id=?",(incident,))
+        return result
     save(result, "unconfirmed")
     if direct:
         return  # The authenticated callback updates the original DM.
     receipt = "unconfirmed"
-    if result != "notice_failed" and triage.settings() == cfg:
+    if cfg["dm"] and result != "notice_failed" and triage.settings() == cfg:
         receipt = triage.send(cfg["dm"], f"luluctl · {tag} {RESULTS[result]}. 자동 재시도 없음.")
         save(result, receipt)
     if receipt != "sent":
@@ -304,9 +322,8 @@ def poll(db, armed, now):
             JOIN routing q ON q.id=i.id
             WHERE i.first>=? AND q.state='candidate' AND i.status='reviewing'
             AND r.done=1 AND r.policy=? AND r.dm='waiting'
-            AND r.apple IN ('verify','narrow') AND (r.hermes IN ('verify','narrow')
-                OR (r.hermes='off' AND EXISTS (SELECT 1 FROM decisions d WHERE d.id=i.id
-                    AND d.outcome='candidate' AND d.vote='notify' AND d.signal IN ('functional','dns'))))
+            AND r.apple IN ('verify','narrow') AND EXISTS (SELECT 1 FROM decisions d WHERE d.id=i.id
+                    AND d.outcome='candidate' AND d.vote='notify' AND d.signal IN ('functional','dns'))
             AND r.target='other' ORDER BY i.first DESC""",
             (max(now-FRESH+GRACE, armed["since"]), triage.fingerprint(cfg))).fetchall():
         import routing
@@ -370,11 +387,11 @@ def reviewed_restore(db,row,cfg):
     if row["done"]!=1 or row["apple"] not in ("keep","verify","narrow"):
         return False
     if not cfg.get("decision"):
-        return row["hermes"] in ("keep","verify","narrow")
+        return True
     import decision
     evidence=db.execute("""SELECT d.model,d.vote,d.signal,d.outcome,r.policy FROM decisions d
           JOIN reviews r USING(id) WHERE d.id=?""",(row["id"],)).fetchone()
-    return bool(row["hermes"]=="off" and evidence and evidence["policy"]==triage.fingerprint(cfg)
+    return bool(evidence and evidence["policy"]==triage.fingerprint(cfg)
                 and decision.remote(cfg["decision"],evidence["model"])
                 and cfg["decision"]["model"] in ("auto",evidence["model"])
                 and evidence["vote"] in ("notify","observe")
@@ -425,7 +442,7 @@ def owner_offer(db,row,cfg,displayed=None, *, grant=False, snapshot=None, return
 
 def process_owner_request(db,armed,cfg):
     row=db.execute("""SELECT i.id,i.first,i.app,o.proof,o.deadline,r.policy,r.dm,r.done,r.target,
-                     r.apple,r.hermes,b.decision FROM owner_requests o JOIN incidents i ON i.id=o.incident
+                     r.apple,b.decision FROM owner_requests o JOIN incidents i ON i.id=o.incident
                      JOIN routing q ON q.id=i.id JOIN reviews r ON r.id=i.id
                      JOIN buttons b ON b.incident=i.id
                      WHERE q.state='requested' AND o.state='requested' AND b.decision IN ('restore','restore_now','allow') AND b.updated=0
@@ -447,3 +464,43 @@ def process_owner_request(db,armed,cfg):
             db.execute("UPDATE owner_requests SET state='closed' WHERE incident=?",(ident,))
             db.execute("UPDATE routing SET state='question' WHERE id=? AND state='requested'",(ident,))
     return True
+
+
+def terminal(args):
+    """Preview by default. Reconstruct the exact same proposal before reservation."""
+    import buttons, routing
+    installed()
+    with spool.connect(triage.STATE,"desktop") as db:
+        require(db.execute("SELECT source FROM config").fetchone()[0]=="unified-log","live_source_required")
+        db.executescript(TABLES)
+        db.execute(buttons.SCHEMA)
+        cfg=verified_config()
+        armed=active(db)
+        require(armed,"repair_not_armed")
+        now=time.time()
+        row=routing.lookup(db,args.id)
+        require(row["state"]=="question" and row["answer_deadline"]>now,"no_open_question")
+        require(row["lane"]=="other" and row["target"]=="other","protected_or_unverified")
+        plan=candidate(row,armed,now,grant=args.answer=="allow")
+        require(plan,"no_verified_passive_rule")
+        _,ext,raw=studio.recheck(plan,armed)
+        studio.prepare(raw,ext,"grant" if plan.grant else "restore",[plan.uid])
+        require(not restart_wait(db,now) and not other_restart(db,row["id"],now)
+                and not db.execute("""SELECT 1 FROM repairs WHERE ref=? OR created>?
+                    OR state IN ('failed','blocked_again')""",
+                    (plan.ref,now if plan.grant else now-COOLDOWN)).fetchone(),"restart_locked")
+        ev=plan.evidence
+        confirm=digest(json.dumps([row["id"],args.answer,proof(plan),armed["since"],triage.fingerprint(cfg)]))
+        if not args.confirm:
+            emit(kind="preview",id=row["id"],action=args.answer,app=label(ev.path),
+                 identifier=plan.key.split(":",1)[0],endpoint=ev.host+":"+ev.port,
+                 expires=ev.at+plan.lifetime,confirm=confirm,firewall_changed=False,
+                 warning="One LuLu restart may briefly interrupt filtering. Applies to this signed identity and endpoint.")
+            return
+        require(confirm==args.confirm,"preview_changed")
+        emit(kind="restart_notice",id=row["id"],action=args.answer,
+             warning="Applying approved rule. One restart may briefly interrupt filtering.")
+        result=execute(db,plan,row["id"],armed,cfg,direct=True,local=True)
+        require(result,"reservation_failed")
+        emit(kind="decision_result",id=row["id"],state=result,detail=RESULTS[result])
+        return int(result not in ("readback_only","allowed_observed"))

@@ -230,7 +230,7 @@ def lookup(db, short):
     if not re.fullmatch("[0-9a-f]{8,32}", short):
         raise Problem("need_incident_id")
     rows = db.execute("""SELECT i.id,i.app,i.first,i.last,i.total,i.status,q.lane,q.state,q.answer_deadline,
-                       r.done,r.apple,r.hermes,r.category,r.target,r.allows,r.blocks
+                       r.done,r.apple,r.category,r.target,r.allows,r.blocks
                        FROM routing q JOIN incidents i USING(id) JOIN reviews r USING(id)
                        WHERE i.id LIKE ?""", (short+"%",)).fetchall()
     if len(rows) != 1:
@@ -272,7 +272,7 @@ def command(db, args):
     if args.action == "decide":
         emit(kind="decision", id=emit_id, answer=answer, firewall_changed=False,
              remembered=answer=="keep",
-             **({k:row[k] for k in ("category","target","allows","blocks","apple","hermes")}
+             **({k:row[k] for k in ("category","target","allows","blocks","apple")}
                 if answer == "investigate" else {}))
         return
     if args.names:

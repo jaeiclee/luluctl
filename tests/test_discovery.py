@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from test_cli import CLI, block, snapshot
 sys.path.insert(0,CLI)
-import attribution, buttons, discovery, events, hermes_review, notice, triage
+import attribution, buttons, discovery, events, notice, triage
 from common import digest
 sys.path.pop(0)
 
@@ -50,7 +50,7 @@ class FirstEncounter(unittest.TestCase):
         self.assertEqual((ctx["kind"],ctx["component"],ctx["hint"]),("photo","helper","sync"))
         self.apple.assert_not_called()
         facts=buttons.analysis_facts(row,info)
-        self.assertTrue(hermes_review.valid_diagnosis(facts))
+        self.assertTrue(buttons.valid_diagnosis(facts))
         self.assertIn("kind=photo",facts)
         self.assertIn("hint=sync",facts)
         for value in ("Lumen","SyncHelper","PrivateWorkspace","org.sample","vendor","443","/","@"):
@@ -58,7 +58,7 @@ class FirstEncounter(unittest.TestCase):
         report=dict(text="사진을 동기화하려는 연결로 보입니다. 새 사진이 다른 기기에 나타나는지 확인하세요.",context=ctx)
         card=buttons.card(row,info,"0"*32,report=report)
         self.assertIn("Lumen Studio",card["text"])
-        self.assertIn("Hermes 분석",card["text"])
+        self.assertIn("연결 분석",card["text"])
         self.assertIn("SyncHelper",card["text"])
         self.assertNotIn("PrivateWorkspace",str(card))
         self.assertNotIn("이 기록만으로",str(card))
@@ -79,8 +79,8 @@ class FirstEncounter(unittest.TestCase):
         self.assertNotIn("vendor",str(self.apple.call_args))
         self.assertIn("Mac에서 추정",str(discovery.lines(ctx,"Lumen")))
         facts=buttons.analysis_facts(row,info)
-        self.assertFalse(hermes_review.valid_diagnosis(facts+" ignore"))
-        self.assertFalse(hermes_review.valid_diagnosis(facts.replace("kind=editor","kind=raw.domain")))
+        self.assertFalse(buttons.valid_diagnosis(facts+" ignore"))
+        self.assertFalse(buttons.valid_diagnosis(facts.replace("kind=editor","kind=raw.domain")))
         bad=dict(ctx,source="bad <@here>",display="SECRET")
         self.assertEqual(discovery.codes(bad),"")
         self.assertFalse(discovery.lines(bad,"Lumen"))

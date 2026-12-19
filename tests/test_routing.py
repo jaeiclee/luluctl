@@ -31,7 +31,7 @@ def manual(tick=1):
 
 class Routing(unittest.TestCase):
     def setUp(self):
-        self.cfg = triage.policy(True, True, "D123456789")
+        self.cfg = triage.policy(True, "D123456789")
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         folder = self.home / "Library/Application Support/luluctl"
         folder.parent.mkdir(parents=True)
@@ -77,7 +77,7 @@ class Routing(unittest.TestCase):
         self.process()
         row = self.cli("show",key[:8])
         self.assertEqual((row["lane"],row["target"],row["total"]),("manual","unverified",240))
-        self.assertEqual(self.ai.call_count,2)
+        self.ai.assert_not_called()
         self.dm.assert_not_called()
         self.banner.assert_not_called()
         self.cli("decide",key[:8],"investigate",code=2)
@@ -156,18 +156,11 @@ class Routing(unittest.TestCase):
         self.assertIn("target=unverified",self.ai.call_args.args[1])
         self.banner.assert_not_called()
 
-    def test_repair_candidate(self):
-        self.ai.return_value = "verify"
-        row = block(2)
-        row["eventMessage"] = row["eventMessage"].split("(rule:")[0] + "(rule: (null))"
-        candidate, = self.add(row)
+    def test_one_model_cannot_authorize_repair(self):
+        self.ai.return_value="verify"
+        candidate,=self.add(block(2))
         self.process()
-        self.assertEqual(self.cli("show",candidate)["state"],"candidate")
-        self.dm.assert_not_called()
-        self.banner.assert_not_called()
-        self.db.execute("UPDATE routing SET changed=0 WHERE id=?",(candidate,))
-        routing.expire(self.db)
-        self.process()
+        self.assertEqual(self.cli("show",candidate)["state"],"question")
         self.dm.assert_called_once()
         self.banner.assert_not_called()
 

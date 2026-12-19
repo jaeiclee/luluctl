@@ -95,9 +95,8 @@ def destination(peer, rule, local):
 
 
 def runtime_title(path):
-    # Location describes the installation, never the script or its caller.
-    if path==str(Path.home()/".hermes/node/bin/node"):
-        return "Hermes용 Node.js"
+    if Path(path).name=="node":
+        return "Node.js"
     return None
 
 
@@ -143,11 +142,6 @@ def describe(row, local=False, *, snapshot=None, discover=False, owner_retry=Fal
     # A path and a timestamp alone cannot identify the first reviewed block.
     fallback = dict(app=CATEGORY[row["category"]], targets=[], matched="근거 재확인 불가",
                     verified=False, coverage=0)
-    if owner_retry:
-        # A dismissed card can be much older than the log reconstruction window.
-        known=str(Path.home()/".hermes/node/bin/node")
-        if row["app"]==digest(known):
-            fallback["app"]=runtime_title(known)
     try:
         age = time.time()-row["first"]
         limit = 900 if local or owner_retry else 120
@@ -283,7 +277,7 @@ def render(row,info,*,endpoint=None,analysis=None,restoring=False):
     if analysis and not re.search(r"알 수 없|확인되지 않|확인할 수 없|정체가|어떤 기능|연결이 필요한 기능|기능이 실패하는지", analysis):
         if not info.get("role") and not services and purpose and purpose[0].startswith("이 기록만으로"):
             purpose=[]
-        purpose.append("*Hermes 분석* · "+analysis)
+        purpose.append("*연결 분석* · "+analysis)
     hint=info.get("package_hint") if not endpoint else None
     if hint in ("npm","Python"):
         purpose=[f"*{hint} 패키지 조회·다운로드로 추정* · 같은 시각에 생성된 자동 차단 규칙과 대조했습니다.",

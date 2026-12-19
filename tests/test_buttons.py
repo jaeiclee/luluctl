@@ -23,7 +23,7 @@ class Buttons(unittest.TestCase):
         self.db.execute(buttons.SCHEMA)
         routing.install(self.db)
         self.enterContext(patch.object(triage,"STATE",Path(self.enterContext(tempfile.TemporaryDirectory()))))
-        self.cfg=triage.policy(True,True,"D123456789",True)
+        self.cfg=triage.policy(True,"D123456789",True)
         self.enterContext(patch("triage.settings",return_value=self.cfg))
         self.api=Mock()
         self.api.chat_postMessage.return_value=dict(ok=True,channel=self.cfg["dm"],ts="123.456")
@@ -42,7 +42,7 @@ class Buttons(unittest.TestCase):
         if not test: self.db.execute("UPDATE routing SET state='question'")
         card=self.api.chat_postMessage.call_args.kwargs
         control=card["blocks"][2]["elements"][0]
-        self.assertIn("Hermes 분석",card["text"])
+        self.assertIn("연결 분석",card["text"])
         self.assertNotIn("24시간",json.dumps(card,ensure_ascii=False))
         return dict(user="owner",dm=self.cfg["dm"],ts="123.456",action=control["action_id"],key=control["value"])
 
@@ -84,13 +84,10 @@ class Buttons(unittest.TestCase):
         self.click(item)
         self.assertEqual(routing.lookup(self.db,self.ident)["state"],"keep")
 
-    def test_analysis_and_decision_generated_in_one_call(self):
-        with patch("triage.run",return_value="decision=verify\nreport=기능이 멈췄는지 확인하세요.") as model:
-            decision=triage.evaluate("hermes",buttons.analysis_facts(*buttons.sample()),self.ident)
-            self.assertEqual(decision,"verify")
-            self.assertIn("확인하세요",triage._explanations.pop(self.ident))
-            model.assert_called_once()
-            self.assertNotIn("example.org",str(model.call_args))
+    def test_unknown_review_engine_cannot_launch_external_program(self):
+        with patch("triage.run") as model,self.assertRaises(triage.Problem):
+            triage.evaluate("other","untrusted")
+        model.assert_not_called()
 
     def test_persistent_keep_and_synthetic_separation(self):
         item=self.send(test=True)

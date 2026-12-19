@@ -1,12 +1,9 @@
-"""Supervised migration of approved Homebrew rules via the pinned pinned writer."""
+"""Supervised migration of approved Homebrew rules via the bundled writer."""
 from pathlib import Path
 from datetime import datetime
-import hashlib
 import json
 import os
-import plistlib
 import signal
-import tempfile
 import threading
 import time
 import uuid
@@ -70,36 +67,17 @@ def final_check(before,after,moves):
                     not any(x[0] for x in semantics(new,src)),"scope_changed")
 
 
-def normalized(data,start):
-    archive=plistlib.loads(data)
-    objects=archive["$objects"]
-    for r in objects[start:]:
-        if not isinstance(r,dict) or not ("uuid" in r and "action" in r):
-            continue
-        require(int(r["uuid"])>=start and int(r["creation"])>=start,"unexpected_reference")
-        objects[int(r["uuid"])]="new"
-        objects[int(r["creation"])]["NS.time"]=0.0
-    return hashlib.sha256(plistlib.dumps(archive,fmt=plistlib.FMT_BINARY)).digest()
-
-
 def stage(raw,moves,ext):
     ids={r["uuid"]:r for r in eligibility.decode(raw)}
     steps=[s for m in moves for s in m.steps]
     require(0<len(steps)<=64,"batch_too_large")
-    start=len(plistlib.loads(raw)["$objects"])
-    checks=[]
-    with tempfile.TemporaryDirectory() as folder:
-        target=Path(folder)/"rules.plist"
-        target.write_bytes(raw)
-        for s in steps:
-            if s[0]=="disable" and ids[s[-1]]["action"]==0:
-                require(confirmed_passive(ids[s[-1]],ext),"unproven_passive")
-            studio.run("/usr/bin/sudo","-n","-l",*studio.writer(),*s)
-            out,_=studio.run(*studio.writer(),"--file",str(target),*s)
-            require(("OK:" if s[0]=="add" else "disabled uuid=") in out,"writer_refused")
-            checks.append(normalized(target.read_bytes(),start))
-        final_check(raw,target.read_bytes(),moves)
-    return steps,start,checks
+    for s in steps:
+        if s[0]=="disable" and ids[s[-1]]["action"]==0:
+            require(confirmed_passive(ids[s[-1]],ext),"unproven_passive")
+    items=[[str(a),str(b)] for m in moves for a,b in m.files]
+    job,after=studio.prepare(raw,ext,"migrate",items)
+    final_check(raw,after,moves)
+    return job,after
 
 
 def unchanged(moves):
@@ -134,13 +112,13 @@ def filter_started(ext,since):
 def apply(raw,moves,expected,live,mark):
     gui,ext=expected
     studio.privileges()
-    steps,start,checks=stage(raw,moves,ext)
-    return commit_batch(raw,expected,live,mark,steps,start,checks,
+    job,after=stage(raw,moves,ext)
+    return commit_batch(raw,expected,live,mark,job,after,
                         lambda:unchanged(moves),lambda a,b:final_check(a,b,moves))
 
 
-def commit_batch(raw,expected,live,mark,steps,start,checks,unchanged_check,verify):
-    """Only preflighted steps with an independent expected archive after each write."""
+def commit_batch(raw,expected,live,mark,job,after,unchanged_check,verify):
+    """One verified atomic replacement and one targeted restart per batch."""
     gui,ext=expected
     unchanged_check()
     require(live() and studio.health()==expected and review.ARCHIVE.read_bytes()==raw,"changed_before_write")
@@ -159,20 +137,12 @@ def commit_batch(raw,expected,live,mark,steps,start,checks,unchanged_check,verif
         require(studio.process(True)==ext and live(),"changed_before_write")
         unchanged_check()
         require(live(),"changed_before_write")
-        last=raw
-        for s,check in zip(steps,checks,strict=True):
-            require(review.ARCHIVE.read_bytes()==last and not os.path.lexists(str(review.ARCHIVE)+".tmp-lulu_rules"),
-                    "concurrent_edit")
-            out,_=studio.run("/usr/bin/sudo","-n",*studio.writer(),*s)
-            last=review.ARCHIVE.read_bytes()
-            require(("OK:" if s[0]=="add" else "disabled uuid=") in out and
-                    normalized(last,start)==check,"write_unconfirmed")
-        verify(raw,last)
-        unchanged_check()
-        require(studio.process(True)==ext and review.ARCHIVE.read_bytes()==last,"unstable")
+        require(review.ARCHIVE.read_bytes()==raw and studio.process(True)==ext,"concurrent_edit")
         since=time.time()
-        out,_=studio.run("/usr/bin/sudo","-n",*studio.writer(),"reload","--force",timeout=26)
-        require("respawned" in out and "WARNING" not in out,"restart_unconfirmed")
+        studio.commit(job,after)
+        last=review.ARCHIVE.read_bytes()
+        require(last==after,"write_unconfirmed")
+        verify(raw,last)
     finally:
         studio.run("/usr/bin/open","-g",str(studio.APP))
     for _ in range(18):
@@ -234,7 +204,7 @@ def execute(db,cfg,moves):
     try:
         text="Homebrew 업데이트 "+", ".join(names)+f" · 기존 허용과 차단 예외를 새 버전으로 옮기기 위해 {recovery.GRACE}초 후 LuLu를 한 번 재시작합니다. 필터링이 잠시 중단될 수 있습니다. 취소는 `luluctl brew off`"
         warning=f"brew {len(names)}종 권한 이전 · {recovery.GRACE}초 후 LuLu 재시작 1회, 필터 일시 중단 가능"
-        if (live() and triage.send(config["dm"],text)=="sent"
+        if (live() and (not config["dm"] or triage.send(config["dm"],text)=="sent")
                 and desktop.submit(digest("warn"+ref),warning)=="native"):
             result="cancelled"
             time.sleep(recovery.GRACE)
@@ -266,7 +236,7 @@ def execute(db,cfg,moves):
          "cancelled":"취소 또는 조건 변경으로 이전 중단","notice_failed":"예고 미확인으로 이전 중단"}[result]
     receipt="unconfirmed"
     try:
-        if result!="notice_failed" and triage.settings()==config:
+        if config["dm"] and result!="notice_failed" and triage.settings()==config:
             receipt=triage.send(config["dm"],"Homebrew · "+msg)
     except Exception:
         pass

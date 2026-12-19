@@ -113,8 +113,6 @@ def provenance(path,host,at):
                 and binary.parent==root/"Contents/MacOS","not_main")
     else:
         require(p.is_relative_to("/opt/homebrew/Cellar") or p.is_relative_to("/usr/local/Cellar")
-                or p.is_relative_to(Path.home()/".hermes/tools")
-                or p.is_relative_to(Path.home()/".hermes/node/bin")
                 or p.parent in (Path("/usr/local/bin"),Path.home()/".local/bin"),"untrusted_install")
     require(not binary.lstat().st_mode & 0o022 and binary.lstat().st_ctime<=at+1,"writable_or_changed")
     stamp=history_scope.fingerprint(str(binary),at)

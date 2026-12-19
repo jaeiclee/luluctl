@@ -66,9 +66,7 @@ def check_container(item,c):
 
 def helper(fields):
     # No command-line host, general-purpose HTTP method or resource selector.
-    from hermes_cli.env_loader import load_hermes_dotenv
-    from agent.secret_scope import get_secret
-    load_hermes_dotenv()
+    get_secret=os.environ.get
     if fields[0]=="discover":
         print(json.dumps(discover(get_secret,*fields[1:])))
         return 0

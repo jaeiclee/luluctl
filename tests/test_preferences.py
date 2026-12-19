@@ -53,8 +53,8 @@ class Settings(unittest.TestCase):
                     "https://example.com/v1","file:///v1"):
             self.cli("model","configure","--endpoint",url,code=2)
         self.assertEqual(self.cli("config","show")["model"],cfg)
-        self.cli("model","configure","--profile","lab-model")
-        self.assertEqual(self.cli("config","show")["model"]["host"],"lab-model")
+        self.cli("model","configure","--profile","lab-model",code=2)
+        self.assertEqual(self.cli("config","show")["model"],cfg)
         self.cli("model","configure","--host","lab-model",code=2)
 
     def test_inventory_lifecycle(self):

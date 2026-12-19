@@ -21,30 +21,30 @@ DECISIONS = {"keep": "차단 유지", "verify": "원인 확인", "narrow": "제�
              "failed": "검토 실패", "off": "꺼짐", "waiting": "대기"}
 SCHEMA = """CREATE TABLE IF NOT EXISTS reviews (
  id TEXT PRIMARY KEY, policy TEXT, category TEXT, target TEXT,
- allows INTEGER, blocks INTEGER, apple TEXT, hermes TEXT, dm TEXT,
+ allows INTEGER, blocks INTEGER, apple TEXT, dm TEXT,
  attempt INTEGER DEFAULT 0, due REAL DEFAULT 0, done INTEGER DEFAULT 0)"""
 
 
-def policy(apple, hermes, dm, owner_details=False):
-    if type(apple) is not bool or type(hermes) is not bool:
-        raise Problem("invalid_policy")
-    if dm is not None and (not hermes or not re.fullmatch(r"D[A-Z0-9]{8,16}", dm)):
-        raise Problem("need_hermes_and_direct_message_id")
+def policy(apple=False, dm=None, owner_details=False, slack_mode="socket"):
+    if type(apple) is not bool or (dm is not None and not re.fullmatch(r"D[A-Z0-9]{8,16}",dm)):
+        raise Problem("invalid_review_settings")
     if type(owner_details) is not bool or (owner_details and not dm):
         raise Problem("need_owner_dm")
-    cfg = dict(apple=apple, hermes=hermes, dm=dm)
-    if owner_details:
-        cfg["owner_details"] = True
-    return cfg
+    if slack_mode not in ("socket","relay"):
+        raise Problem("invalid_slack_mode")
+    return dict(apple=apple,dm=dm,owner_details=owner_details,slack_mode=slack_mode)
 
 
 def routes():
     if not CONFIG.exists():
-        return policy(False, False, None)
+        return policy()
     info = CONFIG.lstat()
     if CONFIG.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise Problem("unsafe_review_settings")
-    return policy(**json.loads(CONFIG.read_text()))
+    data=json.loads(CONFIG.read_text())
+    if not isinstance(data,dict) or set(data)-{"apple","dm","owner_details","slack_mode"}:
+        raise Problem("reconfigure_review_routes")
+    return policy(**data)
 
 
 def settings():
@@ -105,18 +105,9 @@ service_ready = threading.Event()
 
 def evaluate(engine, data, incident=None):
     package = Path(sys.argv[0]).absolute()
-    if engine == "apple":
-        result = run([package.parent.parent / "MacOS/luluctl", "_review"], data, 15)
-    else:
-        python = Path.home() / ".hermes/hermes-agent/venv/bin/python"
-        prompt = "review " + data if incident else data
-        result = run([python, "-I", "-B", package, "_hermes", prompt], "", 45)
-        lines = result.splitlines()
-        result = lines[0].removeprefix("decision=") if result.startswith("decision=") else ""
-        if incident and len(lines)==2 and re.fullmatch(r"report=[가-힣0-9 .,!?()·]{10,260}",lines[1]):
-            if len(_explanations)>=128:
-                _explanations.pop(next(iter(_explanations)),None)
-            _explanations[incident]=lines[1][7:]
+    if engine!="apple":
+        raise Problem("unknown_engine")
+    result = run([package.parent.parent / "MacOS/luluctl", "_review"], data, 15)
     return result if result in ("keep", "verify", "narrow") else "failed"
 
 
@@ -125,23 +116,26 @@ def summary(row):
         raise Problem("invalid_id")
     if "lane" in row.keys() and row["lane"] in ("manual","muted"):
         return "기존 차단 유지" if row["lane"] == "manual" else "사용자 결정에 따라 알림 보류"
+    if "state" in row.keys() and row["state"] in ("readback_only","allowed_observed","failed","blocked_again","cancelled"):
+        import recovery
+        return recovery.RESULTS[row["state"]]
     if "outcome" in row.keys() and row["outcome"]:
         return {"service_repeat":"동일한 자동 차단 규칙의 앞선 사건에 포함", "service_pending":"서비스 자동 허용 조건 재확인 중", "service_allowed":"서명과 서비스 확인 후 해당 주소만 자동 허용",
                 "service_failed":"적용 결과 불명확 · LuLu 확인 필요","already_allowed":"기존 차단 이후 상시 허용됨", "record":"확인된 진단 서비스만 기록", "notify":"사용자 확인 필요",
                 "candidate":"기존 허용 복구 조건 확인", "observe":"단발성 연결 재확인"}.get(row["outcome"], "처리 상태 확인")
-    if row["apple"]=="off" and row["hermes"]=="off":
-        return "앱 내 분류 결과는 luluctl model status에서 확인할 수 있습니다"
+    if row["apple"]=="off":
+        return "자동 평가 없이 직접 검토합니다"
     facts(row)
-    verdicts = [row[k] for k in ("apple", "hermes") if row[k] != "off"]
+    verdict = row["apple"]
     if row["target"] in ("unverified", "telemetry"):
         reason = "연결 용도를 확인할 수 없어 자동 처리를 보류했습니다"
     elif row["allows"] and row["blocks"]:
         reason = "허용·차단 규칙이 공존합니다. 적용 범위를 먼저 확인하세요"
-    elif "failed" in verdicts or not verdicts or len(set(verdicts)) > 1:
+    elif verdict=="failed":
         reason = "판단 근거 부족. 차단 유지 후 직접 확인하세요"
-    elif verdicts[0] == "narrow":
+    elif verdict == "narrow":
         reason = "필수 기능 장애가 재현되면 해당 연결만 예외 검토"
-    elif verdicts[0] == "keep":
+    elif verdict == "keep":
         reason = "필수 연결이라는 근거가 없어 차단 유지 권장"
     else:
         reason = "필수 기능과 관련된 연결인지 확인하세요"
@@ -152,23 +146,22 @@ def message(row, test=False):
     reason = summary(row)
     title = "luluctl · 연동 테스트 (합성 사건)" if test else "luluctl · 차단 검토"
     return (f"{title}  #{row['id'][:8]}\n"
-            f"내장 AI · {DECISIONS[row['apple']]} / Hermes · {DECISIONS[row['hermes']]}\n"
+            f"내장 AI · {DECISIONS[row['apple']]}\n"
             f"{reason}. 규칙 변경 없음.\n"
             f"분류 {row['category']} · 기본 규칙 허용 {row['allows']} / 차단 {row['blocks']}\n"
             "Mac에서 `luluctl review list`로 확인할 수 있습니다.")
 
 
 def send(dm, body):
-    # An uncertain send is never repeated automatically.
-    response = run([Path.home() / ".local/bin/hermes", "send", "--json", "--to",
-                    "slack:" + dm, "--file", "-"], body, 25)
-    try:
-        receipt = json.loads(response)
-    except ValueError:
-        return "unconfirmed"
-    if (isinstance(receipt, dict) and receipt.get("success") is True and receipt.get("message_id")
-            and not any(receipt.get(k) for k in ("error", "skipped", "partial_success"))):
-        return "sent"
+    if dm:
+        try:
+            import buttons
+            api,_=buttons.client(dm)
+            receipt=api.chat_postMessage(channel=dm,text=body,mrkdwn=False)
+            if receipt.get("ok") and receipt.get("ts") and receipt.get("channel")==dm:
+                return "sent"
+        except Exception:
+            pass
     return "unconfirmed"
 
 
@@ -207,53 +200,31 @@ def process(db, cfg, row):
     if cfg.get("decision"):
         return decision.process(db,cfg,row)
     data = facts(row)
-    for engine in ("apple", "hermes"):
-        if row[engine] in ("waiting", "failed") and time.time() < row["first"] + 120:
-            if settings() != cfg:
-                raise Problem("review_settings_changed")
-            if engine=="hermes" and cfg.get("owner_details"):
-                import buttons
-                import notice
-                current=routing.lookup(db,ident)
-                # Enrich the owner's question only. Neither automatic rule
-                # eligibility nor quiet decisions use inferred app context.
-                explain=current["state"] in ("ask","sending","question")
-                info=notice.describe(current,discover=explain)
-                row[engine]=evaluate(engine, buttons.analysis_facts(current,info),ident)
-                if info.get("context"):
-                    if len(_explanations)>=128 and ident not in _explanations:
-                        _explanations.pop(next(iter(_explanations)),None)
-                    text=_explanations.get(ident)
-                    _explanations[ident]=dict(context=info["context"],
-                                              text=text if isinstance(text,str) else None)
-            else:
-                row[engine] = evaluate(engine, data)
-            db.execute(f"UPDATE reviews SET {engine}=? WHERE id=?", (row[engine], ident))
-    if "failed" in (row["apple"], row["hermes"]) and row["attempt"] == 0:
-        db.execute("UPDATE reviews SET due=? WHERE id=?", (time.time()+4, ident))
+    if row["apple"] in ("waiting","failed") and time.time()<row["first"]+120:
+        if settings()!=cfg:
+            raise Problem("review_settings_changed")
+        row["apple"]=evaluate("apple",data)
+        if cfg.get("owner_details"):
+            import notice
+            current=routing.lookup(db,ident)
+            if current["state"] in ("ask","sending","question"):
+                info=notice.describe(current,discover=True)
+                if len(_explanations)>=128:
+                    _explanations.pop(next(iter(_explanations)),None)
+                _explanations[ident]=dict(context=info.get("context"),text=summary(row))
+        db.execute("UPDATE reviews SET apple=? WHERE id=?",(row["apple"],ident))
+    failed=row["apple"]=="failed"
+    if failed and row["attempt"]==0:
+        db.execute("UPDATE reviews SET due=? WHERE id=?",(time.time()+4,ident))
         return
-    if time.time() >= row["first"] + 120 or settings() != cfg:
-        db.execute("UPDATE reviews SET done=-1 WHERE id=?", (ident,))
-        return
-    route = db.execute("SELECT * FROM routing WHERE id=?", (ident,)).fetchone()
-    if route:
-        failed = "failed" in (row["apple"], row["hermes"])
-        eligible = (row["target"] == "other" and cfg["dm"] and
-                    all(row[k] in ("verify","narrow") for k in ("apple","hermes")))
-        with spool.transaction(db):
-            state = db.execute("SELECT state FROM routing WHERE id=?", (ident,)).fetchone()[0]
-            if state not in ("ask","sending","question","reviewing") or (state=="reviewing" and eligible):
-                _explanations.pop(ident,None)
-            if state == "reviewing":
-                state = "candidate" if eligible else "ask"
-                db.execute("UPDATE routing SET state=?,changed=? WHERE id=?", (state,time.time(),ident))
-            db.execute("""UPDATE reviews SET done=?,dm=CASE WHEN ?='quiet' THEN 'quiet'
-                       ELSE dm END WHERE id=?""", (-1 if failed else 1, state, ident))
-        return
-    # Unrouted rows can be Apple-only or from a previous release. Never
-    # replay an older question or submit another desktop notification.
-    failed = "failed" in (row["apple"], row["hermes"])
-    db.execute("UPDATE reviews SET done=? WHERE id=?", (-1 if failed else 1, ident))
+    with spool.transaction(db):
+        if time.time()>=row["first"]+120 or settings()!=cfg:
+            db.execute("UPDATE reviews SET done=-1 WHERE id=?",(ident,))
+            return
+        db.execute("UPDATE routing SET state='ask',changed=? WHERE id=? AND state='reviewing'",
+                   (time.time(),ident))
+        db.execute("UPDATE reviews SET done=? WHERE id=?",(-1 if failed else 1,ident))
+    delivery_ready.set()
 
 
 def worker():
@@ -286,7 +257,10 @@ def start(db):
     delivery.start()
     updates = threading.Thread(target=update_questions, daemon=True)
     updates.start()
-    return [thread, delivery, updates]
+    import slack_route
+    route=threading.Thread(target=slack_route.worker,daemon=True)
+    route.start()
+    return [thread, delivery, updates, route]
 
 
 def update_questions():
@@ -303,44 +277,52 @@ def enqueue(db, ident, event):
         lane=routing.register(db,ident,event)
         quiet=lane in ("manual","muted")
         auto=False
-        if not quiet and lane=="other" and cfg.get("owner_details") and cfg["apple"]:
+        if not quiet and lane=="other" and cfg["apple"]:
             import recovery
             auto=recovery.possible_auto(db,event)
-        db.execute("""INSERT INTO reviews(id,policy,category,target,apple,hermes,dm,done)
-                      VALUES(?,?,?,?,?,'off',?,?)""",
+        db.execute("""INSERT INTO reviews(id,policy,category,target,apple,dm,done)
+                      VALUES(?,?,?,?,?,?,?)""",
                    (ident,fingerprint(cfg),event.category,event.target,"waiting" if auto else "off",
                     "quiet" if quiet else "waiting",int(quiet)))
         db.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?)",
                    (ident,event.signal,"none","skipped",lane if quiet else "pending",time.time()))
         return
-    if cfg["apple"] or cfg["hermes"]:
-        if cfg["hermes"]:
-            lane = routing.register(db, ident, event)
-            if lane == "muted":
-                db.execute("""INSERT INTO reviews(id,policy,category,target,apple,hermes,dm,done)
-                           VALUES(?,?,?,?,'off','off','quiet',1)""",
-                           (ident,fingerprint(cfg),event.category,event.target))
-                return
-            if lane in ("other","unverified") and cfg.get("owner_details"):
-                import recovery
-                if lane=="unverified" or not recovery.possible_auto(db,event):
-                    db.execute("UPDATE routing SET state='ask' WHERE id=?",(ident,))
-        statuses = ["waiting" if cfg[k] else "off" for k in ("apple", "hermes", "dm")]
-        db.execute("""INSERT INTO reviews(id,policy,category,target,apple,hermes,dm)
-                   VALUES(?,?,?,?,?,?,?)""",
-                   (ident, fingerprint(cfg), event.category, event.target, *statuses))
+    lane=routing.register(db,ident,event)
+    quiet=lane in ("manual","muted")
+    db.execute("""INSERT INTO reviews(id,policy,category,target,apple,dm,done)
+                  VALUES(?,?,?,?,?,?,?)""",
+               (ident,fingerprint(cfg),event.category,event.target,
+                "waiting" if cfg["apple"] and not quiet else "off",
+                "quiet" if quiet else ("waiting" if cfg["dm"] else "off"),int(quiet)))
+    if not quiet and cfg.get("owner_details") and cfg["apple"]:
+        import recovery
+        if lane=="other" and recovery.possible_auto(db,event):
+            return
+    if not quiet and (not cfg["apple"] or cfg.get("owner_details")):
+        db.execute("UPDATE routing SET state='ask' WHERE id=?",(ident,))
 
 
 def command(args):
+    if args.action=="decide":
+        if args.answer in ("allow","restore"):
+            import recovery
+            return recovery.terminal(args)
+        if args.confirm:
+            raise Problem("unexpected_confirmation")
     if args.action in ("show","decide","remembered","forget"):
         with spool.connect(STATE, "desktop") as db:
             routing.install(db)
             return routing.command(db,args)
     if args.action == "configure":
-        configure(policy(args.apple, args.hermes, args.slack_dm, args.owner_details))
+        configure(policy(args.apple, args.slack_dm, args.owner_details,args.slack_mode))
     cfg = settings()
-    emit(kind="review_settings", apple=cfg["apple"], hermes=cfg["hermes"] and not cfg.get("decision",False),
-         decision_model=cfg.get("decision",{}).get("model"), slack_dm=bool(cfg["dm"]), owner_details=cfg.get("owner_details",False))
+    if args.action=="slack-action":
+        import slack_route
+        return slack_route.relay(cfg)
+    if args.action=="list":
+        return list_reviews()
+    emit(kind="review_settings", apple=cfg["apple"],
+         decision_model=cfg.get("decision",{}).get("model"), slack_dm=bool(cfg["dm"]), slack_mode=cfg["slack_mode"] if cfg["dm"] else None, owner_details=cfg.get("owner_details",False))
     if args.action == "button-test":
         import buttons
         receipt=buttons.send("test")
@@ -350,24 +332,25 @@ def command(args):
         return decision.command(args)
     if args.action == "test":
         sample = dict(id="a"*32, category="application", target="unverified", allows=1, blocks=1)
-        for engine in ("apple", "hermes"):
-            sample[engine] = evaluate(engine, facts(sample)) if cfg[engine] else "off"
+        sample["apple"] = evaluate("apple", facts(sample)) if cfg["apple"] else "off"
         dm = "off"
-        if args.send_test and cfg["dm"] and "failed" not in (sample["apple"], sample["hermes"]):
+        if args.send_test and cfg["dm"] and sample["apple"]!="failed":
             dm = send(cfg["dm"], message(sample, True))
-        emit(kind="synthetic_review", apple=sample["apple"], hermes=sample["hermes"], dm=dm)
-        return int(dm == "unconfirmed" or "failed" in (sample["apple"], sample["hermes"]))
-    if args.action == "list":
-        if not (STATE / "luluctl-v1.sqlite").exists():
-            return
-        with spool.connect(STATE, "desktop") as db:
-            db.execute(SCHEMA)
-            routing.install(db)
-            for row in db.execute("""SELECT id,first,app,category,target,allows,blocks,apple,hermes,dm,done,
-                                    q.lane,q.state,d.model,d.vote,d.outcome FROM reviews JOIN incidents USING(id)
-                                    LEFT JOIN routing q USING(id) LEFT JOIN decisions d USING(id)
-                                    ORDER BY first DESC LIMIT 30"""):
-                emit(kind="review", reason=summary(row) if row["done"] == 1 else None, **dict(row))
+        emit(kind="synthetic_review", apple=sample["apple"], dm=dm)
+        return int(dm == "unconfirmed" or sample["apple"]=="failed")
+
+
+def list_reviews():
+    if not (STATE / "luluctl-v1.sqlite").exists():
+        return
+    with spool.connect(STATE, "desktop") as db:
+        db.execute(SCHEMA)
+        routing.install(db)
+        for row in db.execute("""SELECT id,first,app,category,target,allows,blocks,apple,dm,done,
+                                q.lane,q.state,d.model,d.vote,d.outcome FROM reviews JOIN incidents USING(id)
+                                LEFT JOIN routing q USING(id) LEFT JOIN decisions d USING(id)
+                                ORDER BY first DESC LIMIT 30"""):
+            emit(kind="review", reason=summary(row) if row["done"] == 1 else None, **dict(row))
 
 
 def question(row):
@@ -377,11 +360,9 @@ def question(row):
     category = {"system":"시스템", "application":"앱", "runtime":"실행 환경", "other":"기타"}[row["category"]]
     reason = summary(row) if row["done"] == 1 else "AI 검토가 끝나지 않아 차단을 유지 중입니다"
     when = time.strftime("%H:%M", time.localtime(row["first"]))
-    return (f"Hermes · {when} {category} 연결 차단  #{short}\n{reason}.\n"
-            "그때 사용 중인 기능이 멈췄나요? 24시간 안에 이 DM에 답해 주세요.\n"
-            f"• `luluctl {short} 유지`  같은 연결에 대한 결정을 기억합니다.\n"
-            f"• `luluctl {short} 점검`  원인과 가능한 조치를 확인해요.\n"
-            f"답이 없으면 차단을 유지합니다. Mac에서 앱 확인  `luluctl review show {short} --names`")
+    return (f"luluctl · {when} {category} 연결 차단  #{short}\n{reason}.\n"
+            f"확인  luluctl review show {short} --names\n"
+            f"결정  luluctl review decide {short} keep 또는 dismiss")
 
 
 def dispatch(db, cfg):
@@ -397,8 +378,9 @@ def dispatch(db, cfg):
         return True
     db.execute("UPDATE reviews SET dm='unconfirmed' WHERE id=?", (ident,))
     if cfg.get("owner_details"):
-        import buttons
-        receipt = buttons.send(ident,_explanations.pop(ident,None))
+        import buttons,slack_route
+        receipt = (buttons.send(ident,_explanations.pop(ident,None))
+                   if slack_route.available(cfg) else "unconfirmed")
     else:
         receipt = send(cfg["dm"], question(row))
     with spool.transaction(db):

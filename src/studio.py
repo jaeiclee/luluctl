@@ -1,5 +1,7 @@
-"""Optional local adapter. Exact grants require owner authorization or armed service policy. No privilege setup or sweep."""
-import hashlib
+"""Coordinate verified user-side plans and the fixed root-owned writer."""
+import uuid
+import permissions
+import rule_writer
 import json
 import os
 from pathlib import Path
@@ -16,8 +18,6 @@ from review import ARCHIVE
 
 APP = Path("/Applications/LuLu.app")
 EXT = "com.objective-see.lulu.extension"
-WRITER = Path.home() / "Library/Application Support/luluctl/adapter/lulu_rules.py"
-PIN = "d7f90c1aaa65da3c2ee2983e97d6d2a27df88b096e819218786c25b5f33085e0"
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 
 
@@ -57,28 +57,26 @@ def identity(path):
     return key
 
 
-def writer():
-    info = WRITER.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
-            and hashlib.sha256(WRITER.read_bytes()).hexdigest() == PIN, "writer_mismatch")
-    return ["/usr/bin/python3", str(WRITER)]
-
-
-def grant_args(plan):
-    require(plan.grant, "owner_grant_required")
-    ev = plan.evidence
-    return ["add", "--key", plan.key, "--path", ev.path, "--action", "allow",
-            "--addr", ev.host, "--port", ev.port, "--match", "exact"]
+def privileges():
+    permissions.invoke({"check":1},b"ready")
 
 
 def grant_preflight(plan):
-    run("/usr/bin/sudo", "-n", "-l", *writer(), *grant_args(plan))
+    require(plan.grant, "owner_grant_required")
+    privileges()
 
 
-def privileges():
-    for args in (["disable", "--key", "example", "--uuid", "00000000-0000-0000-0000-000000000000"],
-                 ["reload", "--force"]):
-        run("/usr/bin/sudo", "-n", "-l", *writer(), *args)
+def prepare(raw, ext, op, items):
+    job=dict(op=op,items=items,before=rule_writer.sha(raw),stamp=time.time(),
+             seed=str(uuid.uuid4()),pid=ext[0])
+    try:
+        return job,rule_writer.render(raw,job)
+    except Exception:
+        raise Problem("writer_refused") from None
+
+
+def commit(job, after):
+    permissions.invoke({"job":job,"after":rule_writer.sha(after)},b"committed")
 
 
 def guard():
@@ -106,8 +104,7 @@ def process(extension):
         require(re.fullmatch(r"/Library/SystemExtensions/[A-Fa-f0-9-]{36}/com\.objective-see\.lulu"
                              r"\.extension\.systemextension/Contents/MacOS/com\.objective-see\.lulu\.extension",
                              path), "extension_path")
-        # The installed writer uses a process pattern. Refuse unless it resolves
-        # to precisely the one verified extension, including before applying.
+        # Reject duplicate extension matches before planning a restart.
         require(run("/usr/bin/pgrep", "-f", "objective-see.lulu.extension")[0].split() == found,
                 "ambiguous_reload_target")
         bundle = EXT
@@ -128,9 +125,10 @@ def health():
 
 
 def recheck(plan, armed):
-    privileges()
     if plan.grant:
         grant_preflight(plan)
+    else:
+        privileges()
     gui, ext = health()
     ev = plan.evidence
     require(ext == (ev.pid, ev.sender), "different_sender")
@@ -160,6 +158,10 @@ def confirmed(plan, uid=None):
 def apply(plan, armed, active):
     """A single attempt. The caller durably reserves it before entry."""
     gui, ext, raw = recheck(plan, armed)
+    job, after = prepare(raw,ext,"grant" if plan.grant else "restore",[plan.uid])
+    uid = check_append(raw,after,plan) if plan.grant else None
+    if not plan.grant:
+        check_delta(raw,after,plan.uid)
     require(active() and process(False)[0] == gui, "cancelled")
     os.kill(gui, signal.SIGTERM)
     try:
@@ -174,20 +176,8 @@ def apply(plan, armed, active):
         guard()
         require(process(True) == ext and active() and identity(plan.evidence.path) == plan.key
                 and ARCHIVE.read_bytes() == raw, "changed_before_write")
-        uid = None
-        if plan.grant:
-            # LuLu 4.6.0 uses the last exact match. Keep the passive rule for rollback.
-            out, _ = run("/usr/bin/sudo", "-n", *writer(), *grant_args(plan))
-            uid = check_append(raw, ARCHIVE.read_bytes(), plan)
-            require("added to existing key" in out and "uuid="+uid in out, "write_unconfirmed")
-        else:
-            out, _ = run("/usr/bin/sudo", "-n", *writer(), "disable", "--key", plan.key,
-                         "--uuid", plan.uid)
-            require("disabled uuid=" + plan.uid in out, "write_unconfirmed")
-            check_delta(raw, ARCHIVE.read_bytes(), plan.uid)
-        require(confirmed(plan, uid) and process(True) == ext, "check_failed")
-        out, _ = run("/usr/bin/sudo", "-n", *writer(), "reload", "--force", timeout=26)
-        require("respawned" in out and "WARNING" not in out, "restart_unconfirmed")
+        commit(job,after)
+        require(ARCHIVE.read_bytes()==after and confirmed(plan,uid),"write_unconfirmed")
     finally:
         run("/usr/bin/open", "-g", str(APP))
     # The backup filename guard and UI launch can briefly report busy.

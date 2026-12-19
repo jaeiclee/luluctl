@@ -82,10 +82,8 @@ def infer(key,signal,repeated,category,signature,*,model=MODEL):
 
 
 def helper(fields):
-    """Runs in the existing isolated Hermes interpreter."""
-    from hermes_cli.env_loader import load_hermes_dotenv
-    from agent.secret_scope import get_secret
-    load_hermes_dotenv()
+    """Runs in the isolated CLI interpreter."""
+    get_secret=os.environ.get
     key=get_secret("OPENROUTER_API_KEY","")
     require(key,"model_credentials_unavailable")
     testing=len(fields)==2 and fields[0]=="byok-test"
@@ -110,7 +108,7 @@ def helper(fields):
 
 def call(fields):
     import triage
-    python=Path.home()/".hermes/hermes-agent/venv/bin/python"
+    python=sys.executable
     return triage.run([python,"-I","-B",Path(sys.argv[0]).absolute(),"_model"],
                       json.dumps(fields),6)
 

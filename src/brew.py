@@ -213,10 +213,38 @@ def publish(db,moves,raw,cfg,history):
     db.execute("UPDATE brew_settings SET registry=? WHERE id=1",(json.dumps(cfg["registry"]),))
 
 
-def command(action):
+def register_formula(name,db):
+    require(name and not state(db)["registry"],"enroll_before_enable")
+    keg=bottle.current(name)
+    bottle.receipt(keg)
+    rules=eligibility.decode(review.ARCHIVE.read_bytes())
+    paths=sorted({Path(r["path"]) for r in rules if r["path"]==r["key"] and
+                  r["action"] and not r.get("isDisabled") and Path(r["path"]).is_relative_to(keg)})
+    require(paths,"no_existing_permits")
+    for p in paths:
+        policy(rules,str(p))
+    hashes=bottle.verify(keg,paths,bottle.catalog()[name])
+    history=history_scope.read() or dict(version=1,roots=[],files={})
+    root=digest(str(keg.parent))
+    if root not in history["roots"]:
+        history["roots"].append(root)
+    for p in paths:
+        stamp=history_scope.fingerprint(p,time.time())
+        require(stamp==hashes[bottle.binary(p)],"binary_changed")
+        history["files"][digest(str(p))]=dict(root=root,name=digest(p.name),role="developer",
+                                              basis="permit",sha256=stamp)
+    monitor.atomic(history_scope.location(),json.dumps(history,sort_keys=True))
+    emit(kind="brew_enrolled",formula=name,paths=len(paths),firewall_changed=False)
+
+
+def command(action,formula=None):
     recovery.installed()
     with spool.connect(triage.STATE,"desktop") as db:
         db.executescript(TABLES)
+        if action=="enroll":
+            with spool.transaction(db):
+                return register_formula(formula,db)
+        require(formula is None,"unexpected_formula")
         if action=="enable":
             require(recovery.active(db),"recovery_not_armed")
             studio.health()
