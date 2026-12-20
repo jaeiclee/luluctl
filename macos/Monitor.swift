@@ -9,6 +9,10 @@ enum MonitorStart {
 // stop and exits successfully so launchd stops requesting restarts.
 func claimMonitorStart(in directory: URL) throws -> MonitorStart {
     let fm = FileManager.default
+    if !fm.fileExists(atPath: directory.path) {
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+    }
     let attrs = try fm.attributesOfItem(atPath: directory.path)
     guard attrs[.type] as? FileAttributeType == .typeDirectory,
           attrs[.ownerAccountID] as? UInt32 == getuid(),

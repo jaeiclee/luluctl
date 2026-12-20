@@ -52,6 +52,99 @@ class Decision(unittest.TestCase):
         with patch("decision.decide",return_value=("decider-4b",vote)):
             triage.process(self.db,self.cfg,triage.take(self.db,self.cfg))
 
+    def web(self,tick,host="news.example.org",path="/opt/Python.framework/Versions/3.14/Resources/Python.app",peer="8.8.8.8"):
+        return entry(tick,host,peer,4 if host else 0,path)
+
+    def web_mode(self):
+        self.enterContext(patch("decision.profile",return_value=("other","adhoc")))
+        self.enterContext(patch("history_scope.incident",return_value=None))
+        self.enterContext(patch("notice.describe",return_value={}))
+        self.enterContext(patch("service_policy.assess",return_value=None))
+
+    def test_runtime_web_burst_local_only_and_exact_retries(self):
+        self.web_mode()
+        items=[self.web(1,None)]
+        for i in range(8):
+            items.extend(self.web(10*i+j+2,f"news{i}.example.org") for j in range(3))
+            if i<6:
+                items.append(self.web(10*i+5,None))
+        ids=self.add(*items)
+        self.assertEqual(len(ids),9)
+        for i in range(len(ids)):
+            self.run_vote("observe" if i in (0,8) else "notify")
+        self.assertEqual(self.add(*(self.web(100+i,"news7.example.org") for i in range(4))),[])
+        routing.expire(self.db)
+        self.assertFalse(triage.dispatch(self.db,self.cfg))
+        self.assertEqual(tuple(self.db.execute("""SELECT count(*),sum(total) FROM incidents JOIN decisions USING(id)
+            JOIN reviews USING(id) WHERE outcome='web_batch' AND status='quiet' AND dm='quiet'""").fetchone()),(9,35))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM remembered").fetchone()[0],0)
+        self.assertFalse(spool.claim(self.db))
+        self.send.assert_not_called()
+        self.db.execute("UPDATE incidents SET first=first-21")
+        self.assertEqual(len(self.add(self.web(300,"news7.example.org"))),1)
+
+    def test_runtime_split_scan_and_unrelated_login(self):
+        self.web_mode()
+        first,=self.add(self.web(1))
+        self.run_vote("notify")
+        self.assertFalse(triage.dispatch(self.db,self.cfg))
+        self.add(self.web(2),self.web(3,"a.example.org"),self.web(4,"b.example.org"))
+        routing.expire(self.db)
+        self.assertEqual(routing.lookup(self.db,first)["state"],"quiet")
+        self.run_vote("notify")
+        self.run_vote("notify")
+        login,=self.add(self.web(5,"login.example.org"))
+        self.run_vote("notify")
+        self.assertTrue(triage.dispatch(self.db,self.cfg))
+        self.assertEqual(routing.lookup(self.db,login)["state"],"question")
+        self.send.assert_called_once()
+
+    def test_runtime_same_site_other_app_and_late_observation(self):
+        self.web_mode()
+        first,*_=self.add(self.web(1),self.web(2,peer="8.8.4.4"),self.web(3,"a.example.org"),
+                         self.web(4,"b.example.org",path="/opt/node"))
+        self.run_vote("observe")
+        with patch("time.time",return_value=time.time()+6):
+            routing.expire(self.db)
+            self.assertTrue(triage.dispatch(self.db,self.cfg))
+        self.assertEqual(routing.lookup(self.db,first)["state"],"question")
+
+    def test_runtime_card_explains_shared_scope_without_reply_request(self):
+        row,info=buttons.sample()
+        info.update(app="Python",signals={"unknown"},verified=False,context={"signature":"adhoc"})
+        text=buttons.card(row,info,"b"*32)["text"]
+        self.assertIn("스크립트",text)
+        self.assertIn("Slack에서 허용할 수 없습니다",text)
+        self.assertNotIn("답장",text)
+        self.assertNotIn("필수 연결",text)
+
+    def test_no_site_splitting_without_model_or_with_explicit_ask(self):
+        items=events.parse(snapshot(self.web(1),self.web(2,"docs.example.org")),time.time())
+        self.assertTrue(all(e.web_site for e in routing.prepare(items,self.cfg)))
+        for cfg in ({},dict(self.cfg,policy={"unknown":"ask"})):
+            self.assertTrue(all(e.web_site is None for e in routing.prepare(items,cfg)))
+
+    def test_runtime_web_exclusions(self):
+        for item in (self.web(1,"api.example.org"),self.web(2,"files.pythonhosted.org"),
+                     self.web(3,"dashboard.local"),self.web(4,peer="192.168.0.1"),
+                     self.web(5,path="/opt/Editor.app/Contents/MacOS/node"),entry(6,kind=3,path="/opt/node")):
+            self.assertIsNone(events.parse(snapshot(item),time.time())[0].web_site)
+        self.web_mode()
+        self.add(*(self.web(i,f"news{i}.example.org") for i in range(4)))
+        with patch("decision.profile",return_value=("other","verified")):
+            self.run_vote("notify")
+        with patch("history_scope.incident",return_value={"state":"changed"}):
+            self.run_vote("notify")
+        with patch("byok.fallback",return_value=("none","failed")):
+            self.run_vote("failed")
+        with patch("decision.profile",return_value=("other","unknown")):
+            self.run_vote("notify")
+        import preferences
+        self.cfg["policy"]=dict(preferences.DEFAULTS,unknown="ask")
+        self.add(self.web(6,"other.example.org"))
+        self.run_vote("observe")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM routing WHERE state='ask'").fetchone()[0],5)
+
     def test_model_decides_before_dm_and_cannot_silence_functional_or_mixed(self):
         ident,=self.add(entry(),entry(2,"api.github.com"))
         self.assertFalse(triage.dispatch(self.db,self.cfg))

@@ -141,14 +141,18 @@ class Plan:
         return OWNER_WINDOW if self.grant else FRESH
 
 
-def select(raw, ev, key, armed, now, *, grant=False, local=False):
+def select(raw, ev, key, armed, now, *, grant=False, local=False, task=False, first_task=False):
+    if task:
+        require(grant and not local and key==ev.path and key.startswith("/opt/homebrew/Cellar/python@")
+                and key.endswith("/Resources/Python.app") and ev.port=="443" and (first_task or ev.detail!="(null)")
+                and now-ev.at<FRESH,"invalid_task_plan")
     window = OWNER_WINDOW if grant else FRESH
     require(armed["since"] <= ev.at <= now and now - ev.at < window, "stale")
     peer=ev.host+":"+ev.port
     pair=local_endpoint(peer) if local and grant else endpoint(peer,grant=grant)
     require(pair==(ev.host,ev.port) and (not local or grant),"endpoint_mismatch")
     require(ev.path.startswith("/") and (not key.startswith(("/", "*", "-")) or
-            (local and key==ev.path and key.startswith("/opt/homebrew/Cellar/"))),"identity")
+            ((local or task) and key==ev.path and key.startswith("/opt/homebrew/Cellar/"))),"identity")
     rules = decode(raw)
     hits = []
     permits = []
@@ -205,6 +209,8 @@ def select(raw, ev, key, armed, now, *, grant=False, local=False):
     created = target["creation"]["NS.time"] + APPLE_EPOCH
     require(armed["since"] <= created <= now and abs(created - ev.at) <= FRESH
             and now - created < window, "old_deny")
+    if first_task:
+        require(task and ev.detail=="(null)" and abs(created-ev.at)<=1,"not_first_task")
     # First passive verdicts may be logged before the new rule is attached.
     detail = f", endpoint addr: {ev.host}, endpoint port: {ev.port}, action: 0, type: 4, disabled: 0,"
     require(ev.detail == "(null)" or (ev.detail.startswith("RULE: ") and detail in ev.detail

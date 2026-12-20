@@ -9,7 +9,7 @@ from unittest.mock import Mock,patch
 
 from test_cli import CLI,APP,block,snapshot
 sys.path.insert(0,CLI)
-import buttons,events,notice,routing,spool,triage
+import job_cards,buttons,events,notice,routing,spool,triage
 sys.path.pop(0)
 
 
@@ -159,3 +159,48 @@ class Buttons(unittest.TestCase):
         self.assertTrue(run([header,json.dumps(source).encode()]))
         self.assertFalse(run([header,b"broken"]))
         self.assertFalse(run([json.dumps(dict(source,subsystem="other")).encode()]))
+
+    def test_same_job_two_sites_edit_once_and_keep_independently(self):
+        self.cfg.update(decision=dict(provider="example",model="auto"))
+        cfg=self.cfg
+        ts="123.456"
+        self.api.chat_update.return_value=dict(ok=True,channel=cfg["dm"],ts=ts)
+        self.db.execute("DELETE FROM routing")
+        self.db.execute("DELETE FROM reviews")
+        self.db.execute("DELETE FROM incidents")
+        def describe(row,**kwargs):
+            site="one.example.org" if row["id"]==self.ident else "two.example.org"
+            return dict(buttons.sample()[1],targets=[("`"+site+":443`",1)])
+        self.enterContext(patch("notice.describe",side_effect=describe))
+        self.enterContext(patch("buttons.preview",side_effect=lambda db,cfg,row:(describe(row),None)))
+        ids=[self.ident,"c"*32]
+        for n,ident in enumerate(ids):
+            now=time.time()
+            self.db.execute("INSERT INTO incidents VALUES(?,'app',?,?,1,'sending',0,0,0)",(ident,now,now))
+            self.db.execute("INSERT INTO reviews(id,category,target,done,policy) VALUES(?,'runtime','other',1,?)",
+                            (ident,triage.fingerprint(cfg)))
+            self.db.execute("INSERT INTO routing VALUES(?,?,'other','sending',?,?)",(ident,"scope"+str(n),now,now+300))
+            self.db.execute("INSERT INTO agent_flows VALUES(?,?,'job')",(ident,ident))
+            buttons.post(self.db,cfg,ident,self.api,"owner")
+        self.api.chat_postMessage.assert_called_once()
+        self.api.chat_update.assert_called_once()
+        card=self.api.chat_update.call_args.kwargs
+        self.assertEqual(card["ts"],ts)
+        self.assertIn("one.example.org",card["text"])
+        self.assertIn("two.example.org",card["text"])
+        controls=[b["elements"][0] for b in card["blocks"] if b["type"]=="actions"]
+        self.assertEqual(len(controls),2)
+        self.assertNotEqual(controls[0]["value"],controls[1]["value"])
+        self.click(dict(dm=cfg["dm"],user="owner",action=controls[1]["action_id"],key=controls[1]["value"],ts=ts))
+        self.assertEqual(routing.lookup(self.db,ids[0])["state"],"question")
+        self.assertEqual(routing.lookup(self.db,ids[1])["state"],"keep")
+        self.assertEqual(len([b for b in self.api.chat_update.call_args.kwargs["blocks"] if b["type"]=="actions"]),1)
+        self.assertFalse(self.db.execute("SELECT 1 FROM owner_requests").fetchone())
+
+    def test_unlisted_public_service_needs_a_named_deny_and_public_peer(self):
+        host="manuals.example.org"
+        rule=events.RULE.fullmatch(f"RULE: pid: all, path: /app, name: App, endpoint addr: {host}, "
+                 "endpoint port: 443, action: 0, type: 4, disabled: 0, creation: now, expiration: never")
+        self.assertIn(host,notice.destination("8.8.8.8:443",rule,False))
+        for peer in ("10.0.0.2:443",host+":443","8.8.8.8:53"):
+            self.assertNotIn(host,notice.destination(peer,rule,False))

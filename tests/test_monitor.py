@@ -191,6 +191,9 @@ do { print(try claimMonitorStart(in: state)) } catch { print("unsafe") }
         subprocess.run(["swiftc", ROOT/"macos/Monitor.swift", driver, "-o", binary], check=True)
         def start():
             return subprocess.check_output([binary,self.folder], text=True).strip()
+        new = self.folder/"new"
+        self.assertEqual(subprocess.check_output([binary,new],text=True).strip(), "run")
+        self.assertEqual(new.stat().st_mode & 0o777, 0o700)
         self.count.unlink()
         self.assertEqual([start() for _ in range(7)], ["run"]*4+["notify","stopped","stopped"])
         self.assertTrue(monitor.status(self.folder)["stopped"])

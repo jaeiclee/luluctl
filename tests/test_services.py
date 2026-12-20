@@ -17,7 +17,7 @@ from test_grants import first_contact
 from test_recovery import PATH,KEY,HOST,EXT
 sys.path.insert(0,CLI)
 import brew_apply,buttons,decision,eligibility,events,recovery,routing,service_policy as policy
-import services,spool,studio,triage,standing,notice
+import agent_work,tasks,services,spool,studio,triage,standing,notice
 from common import Problem
 sys.path.pop(0)
 
@@ -150,13 +150,74 @@ class Service(unittest.TestCase):
         self.assertEqual(self.state(ident),"ask")
         self.kill.assert_not_called()
 
-    def test_guard_sends_to_review_without_restart(self):
-        self.db.execute("UPDATE restart_guard SET resume=?",(time.time()+45,))
+    def test_guard_beyond_lifetime_sends_to_review_without_restart(self):
+        self.db.execute("UPDATE restart_guard SET resume=?",(time.time()+65,))
         ident=self.add()
         self.poll()
         self.assertEqual(self.state(ident),"ask")
         self.kill.assert_not_called()
         self.notice.assert_not_called()
+
+    def test_unrelated_recent_success_waits_then_applies_once(self):
+        now=time.time()
+        self.db.execute("INSERT INTO repairs VALUES('previous','prior',?,'readback_only','native')",(now,))
+        recovery.record_restart(self.db,now)
+        ident=self.add()
+        self.poll()
+        self.assertEqual(self.state(ident),"service_pending")
+        self.notice.assert_not_called()
+        self.kill.assert_not_called()
+        with patch("time.time",return_value=now+11):
+            self.poll()
+            self.poll()
+        self.assertEqual(self.state(ident),"service_allowed")
+        self.assertEqual(self.actions,["add","reload","open"])
+
+    def test_expiring_neighbor_does_not_discard_newer_request(self):
+        now=time.time()
+        recovery.record_restart(self.db,now)
+        ident=self.add()
+        fresh=services.pending(self.db)[0]
+        other=dict(fresh,id="other",queued=now-57)
+        with patch("services.pending",return_value=[other,fresh]),patch("services.finish") as stop:
+            self.poll()
+            stop.assert_called_once_with(self.db,"other","guard")
+        self.assertEqual(self.state(ident),"service_pending")
+        self.kill.assert_not_called()
+
+    def test_revalidate_changed_rule_after_spacing(self):
+        now=time.time()
+        recovery.record_restart(self.db,now)
+        ident=self.add()
+        self.poll()
+        self.file.write_bytes(first_contact(self.at,type=3))
+        with patch("time.time",return_value=now+11):
+            self.poll()
+        self.assertEqual(self.state(ident),"ask")
+        self.kill.assert_not_called()
+
+    def test_rolling_limit_survives_reopen(self):
+        now=time.time()
+        for offset in (0,11,22):
+            self.assertTrue(brew_apply.free(self.db,now+offset))
+            with spool.transaction(self.db):
+                recovery.record_restart(self.db,now+offset)
+        with spool.connect(self.root,"desktop") as db:
+            self.assertFalse(brew_apply.free(db,now+59))
+            self.assertEqual(recovery.restart_status(db,now+33)["restart_guard"],"burst")
+            self.assertEqual(recovery.restart_wait(db,now+33),27)
+            self.assertTrue(brew_apply.free(db,now+60))
+            recovery.record_restart(db,now+60)
+            self.assertEqual(recovery.restart_wait(db,now+60),11)
+
+    def test_reblock_is_scoped_but_unsafe_write_still_latches(self):
+        now=time.time()
+        self.db.execute("INSERT INTO repairs VALUES('previous','prior',?,'blocked_again','native')",(now,))
+        self.assertTrue(recovery.blocked(self.db,'previous'))
+        self.assertFalse(recovery.blocked(self.db,'other'))
+        self.assertTrue(brew_apply.free(self.db,now))
+        self.db.execute("UPDATE repairs SET state='failed'")
+        self.assertFalse(brew_apply.free(self.db,now+86400))
 
     def test_pending_expires_to_owner(self):
         ident=self.add()
@@ -270,6 +331,7 @@ class Service(unittest.TestCase):
         self.sleep.side_effect=during
         self.poll()
         self.assertEqual(self.actions,["add","add","reload","open"])
+        self.assertEqual(recovery.restart_status(self.db,time.time())["restarts_in_window"],1)
         self.assertEqual([self.state(i) for i in (ident,*second)],["service_allowed"]*2)
 
     def test_approval_alone_insufficient(self):

@@ -254,6 +254,27 @@ def store(raw, after, st):
     check(ARCHIVE.read_bytes()==after)
 
 
+def restart_window(last,now):
+    # Keep the scalar lock compatible with previously installed writers. Old
+    # installations have no window file. Honor their outstanding minute.
+    path=BASE/"restart-window"
+    if not path.exists():
+        check(now-last>=60)
+        return []
+    safe(path)
+    check(path.stat().st_size<=256)
+    stamps=json.loads(path.read_bytes())
+    check(type(stamps) is list and 1<=len(stamps)<=3 and
+          all(type(t) in (int,float) and 0<t<=now for t in stamps) and stamps==sorted(stamps))
+    if stamps[-1]!=last:
+        # Interrupted metadata update or an older writer: wait a full window.
+        check(now-max(last,stamps[-1])>=60)
+        return []
+    recent=[t for t in stamps if now-t<60]
+    check(now-last>=10 and len(recent)<3)
+    return recent
+
+
 def serve():
     check(len(sys.argv)==1 and os.geteuid()==0 and sys.flags.isolated and sys.flags.no_site)
     os.umask(0o077)
@@ -272,7 +293,7 @@ def serve():
     with (BASE/"lock").open("a+") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         lock.seek(0)
-        check(time.time()-float(lock.read() or "0")>=60)
+        recent=restart_window(float(lock.read() or "0"),time.time())
         for p in (ARCHIVE.parent.parent,ARCHIVE.parent):
             safe(p,True)
         st = safe(ARCHIVE)
@@ -293,9 +314,19 @@ def serve():
         gui=subprocess.run(["/usr/bin/pgrep","-x","LuLu"],stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL,timeout=3,env={"LC_ALL":"C"})
         check(gui.returncode==1)
+        stamp=time.time()
+        with tempfile.NamedTemporaryFile(dir=BASE,delete=False) as f:
+            tmp=Path(f.name)
+            try:
+                f.write(json.dumps(recent+[stamp]).encode())
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(tmp,BASE/"restart-window")
+            finally:
+                tmp.unlink(missing_ok=True)
         lock.seek(0)
         lock.truncate()
-        lock.write(str(time.time()))
+        lock.write(str(stamp))
         lock.flush()
         os.fsync(lock.fileno())
         store(raw,after,st)

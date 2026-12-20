@@ -163,8 +163,7 @@ def commit_batch(raw,expected,live,mark,job,after,unchanged_check,verify):
 
 def free(db,now):
     return (not recovery.restart_wait(db,now) and not recovery.other_restart(db,"",now)
-        and not db.execute("""SELECT 1 FROM repairs WHERE created>? OR state IN ('failed','blocked_again')""",
-                           (now-recovery.COOLDOWN,)).fetchone()
+        and not recovery.blocked(db)
         and not db.execute("SELECT 1 FROM owner_requests WHERE state='requested'").fetchone())
 
 
@@ -217,12 +216,12 @@ def execute(db,cfg,moves):
             after,started=apply(raw,updated,expected,live,mark)
             with spool.transaction(db):
                 brew.publish(db,updated,after,cfg,history)
-                db.execute("UPDATE restart_guard SET resume=? WHERE id=1",(time.time()+recovery.RESTART_GAP,))
+                recovery.record_restart(db,time.time())
                 count=sum(len(m.steps) for m in updated)
                 added=sum(s[0]=="add" for m in updated for s in m.steps)
                 db.execute("UPDATE brew_history SET added=?,retired=? WHERE ref=?",(added,count-added,ref))
                 outcome="migrated" if started else "filter_unconfirmed"
-                transition(db,ref,outcome,"readback_only")
+                transition(db,ref,outcome,"readback_only" if started else "failed")
             result=outcome
     except Exception:
         if db.execute("SELECT state FROM repairs WHERE ref=?",(ref,)).fetchone()[0]=="applying":

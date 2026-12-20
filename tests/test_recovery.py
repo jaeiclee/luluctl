@@ -176,8 +176,11 @@ class TestCoordinator(unittest.TestCase):
         self.execute()
         self.apply.assert_called_once()
         other = dataclasses.replace(self.plan, ref="another")
-        self.assertFalse(recovery.reserve(self.db, other, ID, self.armed, self.now+3600))
-        self.assertFalse(recovery.reserve(self.db, self.plan, ID, self.armed, self.now+86400))
+        other_id="d"*32
+        self.db.execute("INSERT INTO routing(id,state) VALUES(?,'candidate')",(other_id,))
+        self.assertFalse(recovery.reserve(self.db, other, other_id, self.armed, self.now+1))
+        self.assertFalse(recovery.reserve(self.db, self.plan, other_id, self.armed, self.now+11))
+        self.assertTrue(recovery.reserve(self.db, other, other_id, self.armed, self.now+11))
 
     def test_question_reserved_before_recovery_prevents_restart(self):
         self.db.execute("UPDATE routing SET state='question'")

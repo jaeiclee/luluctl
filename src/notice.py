@@ -81,7 +81,19 @@ def destination(peer, rule, local):
         address = ipaddress.ip_address(host.strip("[]"))
         kind = "공인 IP" if address.is_global else "로컬 또는 특수 IP"
     except ValueError:
-        kind = "도메인 공개 여부 미확인"
+        # The named deny plus a globally routed peer is evidence for display
+        # only. A name, TLS port or service hint alone cannot attest ownership.
+        if (rule and rule[2]==host and rule[4]=="4" and port=="443"
+                and events.consistent(peer,host,port)):
+            import service_policy
+            try:
+                addr=ipaddress.ip_address(peer.rpartition(":")[0].strip("[]"))
+            except ValueError:
+                pass
+            else:
+                if addr.is_global and not addr.is_multicast and service_policy.host_ok(host):
+                    return f"LuLu 차단 규칙과 공인 IP 확인 · `{host}:443`"
+        kind = "주소를 확인할 근거 부족"
     if local and re.fullmatch(r"[a-z0-9.\[\]:_-]{1,253}",host) and not re.search(
             r"token|secret|xox.|sk-|[a-z0-9_-]{24}",host):
         return f"용도 미확인 · `{host}:{port}`"
@@ -290,6 +302,9 @@ def render(row,info,*,endpoint=None,analysis=None,restoring=False):
             signature="adhoc"
         single=bool(endpoint) and len(info["targets"])==1
         recommendation=advice(info["signals"],signature,offer=single and not restoring)
+        if (not endpoint and signature=="adhoc" and info["signals"]<={"numeric","unknown"}
+                and re.fullmatch(r"(?i:python[0-9.]*|ruby|node|deno|bun|perl)",info.get("app",""))):
+            recommendation[0]="어떤 스크립트가 요청했는지는 LuLu 기록에 없습니다. 이 실행 파일에 허용한 주소는 다른 스크립트도 쓸 수 있습니다."
         if hint:
             recommendation[0]="설치 작업이 멈췄다면 해당 저장소만 확인하세요. IP 전체 허용은 권하지 않습니다."
         if single and restoring:

@@ -50,7 +50,9 @@ def routes():
 def settings():
     cfg=routes()
     try:
-        options=preferences.read()
+        # Deadlines are read at transport time. They do not change the owner,
+        # provider or scope of a pending authorization.
+        options=dict(preferences.read(),timeout_ms=preferences.DEFAULTS["timeout_ms"])
         if options!=preferences.DEFAULTS:
             cfg["policy"]=options
         model=decision.settings()
@@ -120,7 +122,9 @@ def summary(row):
         import recovery
         return recovery.RESULTS[row["state"]]
     if "outcome" in row.keys() and row["outcome"]:
-        return {"service_repeat":"동일한 자동 차단 규칙의 앞선 사건에 포함", "service_pending":"서비스 자동 허용 조건 재확인 중", "service_allowed":"서명과 서비스 확인 후 해당 주소만 자동 허용",
+        return {"task_stopped":"에이전트 작업 자동 허용 중단 · luluctl tasks status에서 원인 확인",
+                "web_batch":"공유 실행 환경에서 여러 사이트로 연속 접속 · 차단 유지, 로컬 기록",
+                "web_wait":"여러 사이트로 연속 접속했는지 확인 중", "service_repeat":"동일한 자동 차단 규칙의 앞선 사건에 포함", "service_pending":"서비스 자동 허용 조건 재확인 중", "service_allowed":"서명과 서비스 확인 후 해당 주소만 자동 허용",
                 "service_failed":"적용 결과 불명확 · LuLu 확인 필요","already_allowed":"기존 차단 이후 상시 허용됨", "record":"확인된 진단 서비스만 기록", "notify":"사용자 확인 필요",
                 "candidate":"기존 허용 복구 조건 확인", "observe":"단발성 연결 재확인"}.get(row["outcome"], "처리 상태 확인")
     if row["apple"]=="off":

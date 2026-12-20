@@ -21,7 +21,7 @@ class Parser(argparse.ArgumentParser):
 
 def options():
     cli = Parser(prog="luluctl", description="Identify blocked apps, explain likely impact and review exact connections on macOS")
-    cli.add_argument("--version", action="version", version="luluctl 0.16.0")
+    cli.add_argument("--version", action="version", version="luluctl 0.16.1")
     cli.epilog = "Installed bundle also supports notifications enable, notifications status and credentials --help."
     commands = cli.add_subparsers(required=True, dest="command")
     commands.add_parser("doctor", aliases=["status"], help="check app, default archive and log access")
@@ -34,12 +34,15 @@ def options():
     import homelab,preferences
     homelab.register(services)
     preferences.register(commands)
+    import tasks
+    tasks.register(commands)
     packages=commands.add_parser("brew",help="verify and follow approved Homebrew/core path upgrades")
     packages.add_argument("action",choices=["status","check","enable","off","enroll"])
     packages.add_argument("formula",nargs="?")
     monitor = commands.add_parser("monitor", help="installed desktop supervisor")
     mode = monitor.add_mutually_exclusive_group()
     mode.add_argument("--history", action="store_true", help="show local monitor transitions without starting it")
+    mode.add_argument("--reset-guard", action="store_true", help="reset a stopped monitor after fixing the failure")
     mode.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     check = commands.add_parser("check",help="look up recent LuLu blocks and current rules by app name")
     check.add_argument("app")
@@ -211,7 +214,7 @@ def tail(args, db, fixture):
             routing.expire(db)
             records = [r for r in records if not db.execute(
                 "SELECT 1 FROM seen WHERE key=?", (r.key,)).fetchone()]
-            records = routing.confirm_manual(records)
+            records = routing.prepare(records,triage.settings())
             group = routing.group
         if health:
             health.phase = "commit"
@@ -285,6 +288,8 @@ def event_command(args):
                 args.worker = triage.start(db)
                 if getattr(args, "supervisor", False):
                     import recovery
+                    import tasks
+                    args.worker.append(tasks.start(db))
                     args.worker.append(recovery.start(db))
                     import brew_apply
                     args.worker.append(brew_apply.start(db))
@@ -293,7 +298,8 @@ def event_command(args):
                     retries=threading.Thread(target=buttons.retry_worker,daemon=True)
                     retries.start()
                     args.worker.append(retries)
-                    args.wake = events.wakeup()
+                    import agent_work
+                    args.wake = events.wakeup(agent_work.Stream() if agent_work.enabled() else None)
             import monitor
             def fallback():
                 # A failed log read must not strand an already committed DM fallback.
@@ -353,6 +359,9 @@ def main():
         if args.command=="model":
             import decision
             return decision.command(args)
+        if args.command=="tasks":
+            import tasks
+            return tasks.command(args)
         if args.command=="config":
             import preferences
             return preferences.command(args)
@@ -375,6 +384,15 @@ def main():
                 return monitor.show_history(state)
             import recovery
             recovery.installed()
+            if args.reset_guard:
+                info = state.lstat()
+                if state.is_symlink() or not state.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise Problem("need_private_directory")
+                if monitor.starts(state) != 5:
+                    raise Problem("monitor_not_stopped")
+                monitor.reset_guard(state)
+                emit(kind="monitor_reset", started=False)
+                return 0
             health = monitor.Health(state if args.managed else None)
             try:
                 return event_command(argparse.Namespace(command="events", action="tail", state=state, cycles=None,

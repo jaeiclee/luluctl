@@ -31,6 +31,8 @@ class Block:
     recovery_peer: str | None = None
     legacy_scope: str | None = None
     signal: str = "unknown"
+    request_host: str | None = None
+    web_site: str | None = None  # transient, app-scoped digest or empty for a numeric peer
 
 
 # LuLu can report a numeric peer while its matched rule names the DNS service.
@@ -119,6 +121,41 @@ def service_signal(path, peer, detail):
         return "unknown"
 
 
+def shared_runtime(path):
+    if ".app/" in path:
+        return False
+    return bool(re.fullmatch(r"python[0-9.]*|ruby|node|deno|bun|perl",label(path).lower())
+                or re.search(r"/Python[.]framework/Versions/[0-9.]+/Resources/Python[.]app$",path))
+
+
+def web_site(path,peer,detail,signal):
+    """Only unidentified HTTPS traffic. Never use this evidence for a grant."""
+    if signal not in ("numeric","unknown") or not shared_runtime(path):
+        return None
+    addr,_,port=peer.rpartition(":")
+    if port!="443":
+        return None
+    try:
+        ip=ipaddress.ip_address(addr.strip("[]"))
+        if not ip.is_global or ip.is_multicast:
+            return None
+    except ValueError:
+        return None
+    if detail=="(null)" and signal=="numeric":
+        return ""
+    rule=RULE.fullmatch(detail)
+    if (not rule or rule[1]!=path or rule[4]!="4" or not consistent(peer,rule[2],rule[3])
+            or not detail.startswith("RULE: pid: all, ") or not detail.endswith(", expiration: never")):
+        return None
+    host=rule[2].lower()
+    if (not re.fullmatch(r"(?:[a-z0-9-]+[.])+[a-z]{2,63}",host)
+            or host.split(".")[-1] in ("local","lan","internal","home","corp","localhost","arpa","onion")
+            or re.search(r"(?:^|[.-])(?:api[s]?|auth|login|accounts|update[s]?|registry|download|packages|"
+                         r"pypi|pythonhosted|rubygems|npmjs|nuget|crates|maven|golang|github|sso|oauth)(?:[.-]|$)",host)):
+        return None
+    return digest(path+"\0"+host)
+
+
 def snapshot(seconds):
     if not 1 <= seconds <= 900:
         raise Problem("invalid_window")
@@ -194,10 +231,14 @@ def parse(raw, end):
         elif ".app/Contents/" in path:
             category = "application"
         # Only a heuristic. Never export a hostname, port or the input string.
+        signal=service_signal(path,match[2],match[3])
+        matched=RULE.fullmatch(match[3])
+        host=(digest(matched[2]) if matched and matched[4]=="4" and matched[3]=="443"
+              and matched[1]==path and consistent(match[2],matched[2],matched[3]) else None)
         found[key] = Block(at, app, key, label(path), category, *classify(path, match[2], match[3]),
                            recovery_peer=digest(match[2].lower()),
                            legacy_scope=digest(json.dumps([path, match[2], match[3]])),
-                           signal=service_signal(path,match[2],match[3]))
+                           signal=signal,request_host=host,web_site=web_site(path,match[2],match[3],signal))
     raise Problem("missing_footer")
 
 
@@ -206,7 +247,7 @@ def read(seconds, fixture=None):
     return parse(raw, time.time())
 
 
-def wakeup():
+def wakeup(observer=None):
     """Wake the existing snapshot reader. Stream data never advances the cursor."""
     import threading
     from common import emit
@@ -217,6 +258,12 @@ def wakeup():
             try:
                 cmd = ["/usr/bin/log","stream","--style","ndjson","--predicate",
                        f'subsystem == "{SUBSYSTEM}" AND eventMessage BEGINSWITH "blocked "']
+                if observer:
+                    cmd[2:2]=["--level","debug"]
+                    cmd[-1]=(f'subsystem == "{SUBSYSTEM}" AND (eventMessage BEGINSWITH "blocked " OR '
+                             '(eventMessage BEGINSWITH "found matching rule for " AND eventMessage CONTAINS "action: 0,") OR '
+                             'eventMessage CONTAINS "resolver DNS on the app" OR '
+                             'eventMessage BEGINSWITH "passive mode: action is \'block\'")')
                 with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, env={"LC_ALL":"C"}) as proc:
                     try:
@@ -224,6 +271,13 @@ def wakeup():
                             if line.startswith(b"Filtering the log data"):
                                 continue
                             item = json.loads(line)
+                            if observer and isinstance(item,dict):
+                                try:
+                                    observer(item)
+                                except (ValueError,KeyError,TypeError,AttributeError,OverflowError):
+                                    emit(error=True,issue="invalid_task_hint")
+                                if item.get("formatString")!=FORMAT and not item.get("eventMessage","").startswith("blocked "):
+                                    continue
                             if (item.get("subsystem")!=SUBSYSTEM or item.get("formatString")!=FORMAT
                                     or not MESSAGE.fullmatch(item.get("eventMessage",""))):
                                 raise Problem("unexpected_stream")

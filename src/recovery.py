@@ -2,8 +2,6 @@
 import json
 import os
 import sqlite3
-from pathlib import Path
-import sys
 import threading
 import time
 
@@ -16,13 +14,15 @@ import spool
 import studio
 import triage
 
-COOLDOWN = 6 * 3600
 GRACE = 20
-RESTART_GAP = 60
+RESTART_GAP = 10
+RESTART_LIMIT = 3
+RESTART_WINDOW = 60
 TABLES = """
 CREATE TABLE IF NOT EXISTS restart_guard (
     id INTEGER PRIMARY KEY CHECK(id=1), resume REAL NOT NULL);
 INSERT OR IGNORE INTO restart_guard VALUES(1,0);
+CREATE TABLE IF NOT EXISTS restart_times (completed REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS repair_config (
     id INTEGER PRIMARY KEY CHECK(id=1), armed REAL, permits TEXT, heartbeat REAL, issue TEXT);
 INSERT OR IGNORE INTO repair_config VALUES(1,0,'[]',0,'');
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS repairs (
 RESULTS = {
     "cancelled": "취소 또는 사전 조건 변경. 자동 재시도 없음",
     "failed": "규칙 또는 필터 상태 불확실. 자동 복구 중단, LuLu 상태 확인 필요",
-    "blocked_again": "같은 연결 재차단 확인. 자동 복구 중단",
+    "blocked_again": "같은 연결 재차단 확인. 해당 연결은 재시도하지 않습니다",
     "readback_only": "규칙 반영 및 확장 활성 확인. 실제 연결 허용은 미확인",
     "allowed_observed": "재시작 후 같은 앱·호스트·포트의 LuLu 허용 판정 확인",
     "notice_failed": "사전 안내 확인 실패. 규칙 변경 없이 중단",
@@ -40,8 +40,8 @@ RESULTS = {
 
 
 def installed():
-    path = Path.home() / "Applications/luluctl.app/Contents/Resources/cli.pyz"
-    require(Path(sys.argv[0]).absolute() == path and os.geteuid() != 0, "installed_user_bundle_only")
+    import installation
+    require(installation.installed() and os.geteuid() != 0, "installed_user_bundle_only")
 
 
 def active(db):
@@ -61,11 +61,11 @@ def status(db):
     latest = [dict(r) for r in db.execute(
         "SELECT incident,created,state,receipt FROM repairs ORDER BY created DESC LIMIT 10")]
     age = round(time.time()-config["heartbeat"], 2) if config["heartbeat"] else None
-    locked = db.execute("SELECT 1 FROM repairs WHERE state IN ('applying','observing','announcing','failed','blocked_again')").fetchone()
+    locked = blocked(db)
     emit(kind="repair_status", armed=bool(config["armed"]), since=config["armed"],
          baseline_rules=len(json.loads(config["permits"])), heartbeat_age=age,
          issue=config["issue"], locked=bool(locked), attempts=latest,
-         restart_wait_seconds=round(restart_wait(db,time.time()),1))
+         **restart_status(db,time.time()))
     return int(bool(locked or (config["armed"] and (config["issue"] or age is None or age > 100))))
 
 
@@ -78,7 +78,8 @@ def command(action):
             studio.health()
             studio.privileges()
             permits = baseline(decode(review.ARCHIVE.read_bytes()))
-            emit(kind="preflight", eligible_baseline=len(permits), cooldown_seconds=COOLDOWN,
+            emit(kind="preflight", eligible_baseline=len(permits), cooldown_seconds=RESTART_GAP,
+                 restart_limit=RESTART_LIMIT, restart_window_seconds=RESTART_WINDOW,
                  warning_seconds=GRACE, restart_gap_seconds=RESTART_GAP)
             if action == "arm":
                 with spool.transaction(db):
@@ -122,9 +123,7 @@ def possible_auto(db,event):
     from eligibility import prior, token
     try:
         armed=active(db)
-        if not armed or event.at<armed["since"] or db.execute("""SELECT 1 FROM repairs
-                WHERE created>? OR state IN ('announcing','applying','observing','failed','blocked_again')""",
-                (time.time()-COOLDOWN,)).fetchone():
+        if not armed or event.at<armed["since"] or blocked(db):
             return False
         rules=[r for r in decode(review.ARCHIVE.read_bytes())
                if not r.get("isDisabled") and digest(r["path"])==event.app]
@@ -205,6 +204,32 @@ def restart_wait(db,now):
     return max(0,db.execute("SELECT resume FROM restart_guard WHERE id=1").fetchone()[0]-now)
 
 
+def blocked(db,ref=None):
+    # A re-block after successful filter and rule readback is specific to one ref.
+    # An interrupted write or an uncertain filter state still stops every writer.
+    return bool(db.execute("""SELECT 1 FROM repairs WHERE ref=? OR
+        state IN ('announcing','applying','observing','failed') LIMIT 1""",(ref,)).fetchone())
+
+
+def record_restart(db,now):
+    """One completion per physical restart, including a multi-rule batch."""
+    db.execute("DELETE FROM restart_times WHERE completed<=?",(now-RESTART_WINDOW,))
+    db.execute("INSERT INTO restart_times VALUES(?)",(now,))
+    times=[r[0] for r in db.execute("SELECT completed FROM restart_times ORDER BY completed DESC LIMIT ?",
+                                    (RESTART_LIMIT,))]
+    resume=max(now+RESTART_GAP,times[-1]+RESTART_WINDOW if len(times)==RESTART_LIMIT else 0)
+    db.execute("UPDATE restart_guard SET resume=max(resume,?) WHERE id=1",(resume,))
+
+
+def restart_status(db,now):
+    count=db.execute("SELECT count(*) FROM restart_times WHERE completed>?",(now-RESTART_WINDOW,)).fetchone()[0]
+    wait=restart_wait(db,now)
+    return dict(restart_wait_seconds=round(wait,1),restart_gap_seconds=RESTART_GAP,
+                restart_limit=RESTART_LIMIT,restart_window_seconds=RESTART_WINDOW,
+                restarts_in_window=count,restart_guard=("locked" if blocked(db) else
+                "burst" if wait and count>=RESTART_LIMIT else "spacing" if wait else "ready"))
+
+
 def other_restart(db,ident,now):
     # Called inside the same BEGIN IMMEDIATE as the click claim. The decision
     # covers the interval before the Slack warning has been acknowledged.
@@ -216,9 +241,7 @@ def other_restart(db,ident,now):
 
 def reserve(db, plan, incident, armed, now, *, local=False):
     with spool.transaction(db):
-        if restart_wait(db,now) or active(db) != armed or db.execute("""SELECT 1 FROM repairs WHERE ref=? OR created>?
-             OR state IN ('announcing','applying','observing','failed','blocked_again')""",
-             (plan.ref, now if plan.grant else now-COOLDOWN)).fetchone():
+        if restart_wait(db,now) or active(db) != armed or blocked(db,plan.ref):
             return False
         if local:
             if (other_restart(db,incident,now) or db.execute(
@@ -280,7 +303,8 @@ def execute(db, plan, incident, armed, cfg, *, direct=False, local=False):
                 save("applying", "pending")
                 result = "failed"
                 new = studio.apply(plan, armed, live)
-                db.execute("UPDATE restart_guard SET resume=? WHERE id=1",(time.time()+RESTART_GAP,))
+                with spool.transaction(db):
+                    record_restart(db,time.time())
                 if direct:
                     save("observing", "pending")
                 result = studio.observe(plan, new)
@@ -314,8 +338,7 @@ def poll(db, armed, now):
     import services
     if services.poll(db,armed,now,cfg):
         return
-    if db.execute("""SELECT 1 FROM repairs WHERE created>? OR
-           state IN ('announcing','applying','observing','failed','blocked_again')""", (now-COOLDOWN,)).fetchone():
+    if restart_wait(db,now) or blocked(db):
         return
     # AI can veto. It can never expand the frozen rule set or supply arguments.
     for row in db.execute("""SELECT i.id,i.first,i.app FROM incidents i JOIN reviews r ON i.id=r.id
@@ -411,9 +434,7 @@ def owner_offer(db,row,cfg,displayed=None, *, grant=False, snapshot=None, return
         if not grant and not reviewed_restore(db,row,cfg):
             return None
         plan=candidate(row,armed,now,grant=grant,snapshot=snapshot)
-        if not plan or db.execute("""SELECT 1 FROM repairs WHERE ref=? OR created>? OR
-                state IN ('announcing','applying','observing','failed','blocked_again')""",
-                (plan.ref,now if grant else now-COOLDOWN)).fetchone():
+        if not plan or blocked(db,plan.ref):
             return None
         if displayed is not None and f"`{plan.evidence.host}:{plan.evidence.port}`" not in displayed:
             return None
@@ -486,9 +507,7 @@ def terminal(args):
         _,ext,raw=studio.recheck(plan,armed)
         studio.prepare(raw,ext,"grant" if plan.grant else "restore",[plan.uid])
         require(not restart_wait(db,now) and not other_restart(db,row["id"],now)
-                and not db.execute("""SELECT 1 FROM repairs WHERE ref=? OR created>?
-                    OR state IN ('failed','blocked_again')""",
-                    (plan.ref,now if plan.grant else now-COOLDOWN)).fetchone(),"restart_locked")
+                and not blocked(db,plan.ref),"restart_locked")
         ev=plan.evidence
         confirm=digest(json.dumps([row["id"],args.answer,proof(plan),armed["since"],triage.fingerprint(cfg)]))
         if not args.confirm:

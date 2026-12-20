@@ -71,6 +71,15 @@ if args == ["_identify"] {
     result("unknown")
 }
 
+if args == ["_instruction"] {
+    if #available(macOS 26.0, *) {
+        Task { await classifyInstruction() }
+        dispatchMain()
+    } else {
+        result("unclear", 1)
+    }
+}
+
 if args == ["_service"] {
     if #available(macOS 26.0, *) {
         Task { await classifyService() }

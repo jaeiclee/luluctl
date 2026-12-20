@@ -4,16 +4,20 @@
 
 Find out which app [LuLu](https://objective-see.org/products/lulu.html) blocked, inspect the first connection and decide what happens next from a terminal. The local monitor groups repeats and keeps an incident history. An agent, a decision model and Slack are independent options.
 
-**Unofficial · Preview 0.16.0 · GPL-3.0-only · rule changes off by default**
+**Unofficial · 0.16.1 · GPL-3.0-only · rule changes off by default**
 
-Use the `feature/verified-services` checkout for this preview. The [tagged Homebrew release](#homebrew--experimental-source-install) remains at 0.3.1 and provides read-only monitoring. The writer is experimental. Its fixture tests do not establish live firewall enforcement. Use a disposable test Mac before rolling out unattended changes.
+Install through [Homebrew](#homebrew--experimental-source-install) or build from the release tag. Both use the same CLI, local review queue and supervised monitor. An upgrade from 0.3.1 does not grant admin access, enroll a model, enable shell hooks or configure Slack. The writer is experimental. Its fixture tests do not establish live firewall enforcement. Use a disposable test Mac before rolling out unattended changes.
+
+### What an allow changes
+
+A scoped rule applies to an executable, destination and port. Applying it can briefly interrupt filtering while LuLu restarts. The monitor never edits LuLu’s global lists. In 4.6.0 a [local list reloads on the next matching check](https://github.com/objective-see/LuLu/blob/v4.6.0/LuLu/Extension/BlockOrAllowList.m#L274-L305) and has no port filter. In normal mode the [global block list, then the allow list, take precedence over app rules](https://github.com/objective-see/LuLu/blob/v4.6.0/LuLu/Extension/FilterDataProvider.m#L539-L614). A global allow can therefore override an app-specific manual block. Check existing lists when investigating unexpected results.
 
 ## Local setup
 
 Use macOS 26+, the current Command Line Tools, Python 3.11+ and a separate LuLu installation. Put `~/.local/bin` on PATH. The optional Slack SDK must be installed in the build interpreter **before installation**. See [Slack setup](#optional-slack-delivery).
 
 ```sh
-git clone --branch feature/verified-services https://github.com/jaeiclee/luluctl.git
+git clone --branch v0.16.1 https://github.com/jaeiclee/luluctl.git
 cd luluctl
 make test
 make install
@@ -43,9 +47,9 @@ luluctl repair arm
 luluctl repair status
 ```
 
-**Account-level trust.** The installer copies one standalone script to `/private/var/db/luluctl/writer`. It installs a validated, UID-specific `/private/etc/sudoers.d/luluctl` entry for that root-owned executable with zero command-line arguments. It runs the system Python in isolated mode. No interpreter, user-writable script or shell gets blanket sudo rights. The script accepts bounded JSON on stdin. It reconstructs changes from the current default archive by UUID or same-formula version pair. It checks the archive hashes, signed extension PID, batch limit and a 60-second restart lock. There is no arbitrary file, process or reload operation.
+**Account-level trust.** The installer copies one standalone script to `/private/var/db/luluctl/writer`. It installs a validated, UID-specific `/private/etc/sudoers.d/luluctl` entry for that root-owned executable with zero command-line arguments. It runs the system Python in isolated mode. No interpreter, user-writable script or shell gets blanket sudo rights. The script accepts bounded JSON on stdin. It reconstructs changes from the current default archive by UUID or same-formula version pair. It checks the archive hashes, signed extension PID, batch limit and an independent restart limit of one per 10 seconds and three per rolling minute. There is no arbitrary file, process or reload operation.
 
-**Any process running as this user can call the helper directly** while that grant exists, including outside the monitor's approval, signature, package provenance and model checks. Do not provision it on a shared or untrusted account. Arming controls the coordinator. Only removing the grant revokes that system permission. A new install requires a trusted source checkout. Check `permissions status` after an upgrade and repeat installation if the bytes changed.
+**Any process running as this user can call the helper directly** while that grant exists, including outside the monitor's approval, signature, package provenance and model checks. Do not provision it on a shared or untrusted account. Arming controls the coordinator. Only removing the grant revokes that system permission. Provision only from a trusted installation. Check `permissions status` after an upgrade and repeat installation if the bytes changed.
 
 ### Decide from the CLI
 
@@ -101,7 +105,7 @@ luluctl config reset
 | `--unknown` | `observe` lets a first unidentified peer wait for more evidence. `ask` escalates it. | `observe` |
 | `--diagnostics` | `record` can suppress a verified optional diagnostic. `ask` requests review. | `record` |
 | `--fallback` | `off`, `apple`, or `enrolled` for Apple followed by separately confirmed OpenAI BYOK | `enrolled` |
-| `--timeout-ms` | 250–5000 ms for automatic model selection and per HTTP socket operation | 1000 |
+| `--timeout-ms` | 250–5000 ms per HTTP operation. Auto selection gives an isolated helper two seconds for startup and credentials plus two operation budgets for inventory and inference. | 1000 |
 | `--notice-seconds` | 6–45 seconds for a new verified service | 6 |
 
 Settings changes are atomic and affect new reviews. A settings change during the warning cancels the pending grant. Reset restores the table defaults, including eligible use of an already enrolled provider. It preserves model configuration, enrollment and existing LuLu rules. Use `luluctl services off` to stop new service grants. Manual decisions, evidence checks and restart limits still apply.
@@ -136,7 +140,7 @@ Each new grant requires fresh passive block evidence, a positive service decisio
 
 Run `luluctl model monitor-test` to check the actual installed background worker with one synthetic registry case. This needs an idle worker. The command exits with status 1 when the remote model failed, even if Apple returned a valid fallback. The result names the local model and preserves the remote failure. The request expires after eight seconds if unclaimed. Neither the test nor its reply creates a review, sends a DM or authorizes a rule. A 15-second rate limit applies. In contrast, `model test` runs in the foreground and checks only Halogen.
 
-On an unreachable host during that background test, the isolated helper asks Network.framework for the current route to the same configured LAN endpoint. The diagnostic does not send a key or application data. `host_unreachable_local_network_denied` means macOS refused local network access for this process. See [Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) for local network privacy and app identity. The login job declares its associated bundle and the app explains local network use. Neither sets permission. A successful foreground test is insufficient to establish background connectivity.
+On an unreachable host during that background test, the isolated helper asks Network.framework for the current route to the same configured LAN endpoint. The diagnostic does not send a key or application data. `host_unreachable_local_network_denied` means macOS refused local network access for this process. See [Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) for local network privacy and app identity. The checkout login job declares its associated bundle and the app explains local network use. Neither sets permission. A successful foreground test is insufficient to establish background connectivity.
 
 The app classifies a block before asking the owner. With a decision model configured, the local coordinator chooses the next step before delivery. The Apple model has a separate veto on independently eligible automatic restoration. With Apple review enabled and Halogen set to auto, a failed Halogen decision triggers a single on-device notification review (three-second limit). This fallback is marked `apple-local` and cannot qualify a restoration or replace a second independent review. Unresolved cases reach the owner after the enabled fallbacks finish. `model test` tests Halogen directly so an outage stays visible. Only the separately enabled service policy can qualify a new permission without a click. A lock after a failed write remains in effect until manual inspection. A reviewed failure stays reserved for the same identity, address and port.
 
@@ -144,17 +148,27 @@ The app classifies a block before asking the owner. With a decision model config
 - `model status` includes the last twelve calls with incident prefix, input class, attempts, latency and fixed stage/error codes. The monitor removes these diagnostics with the related incident. Model tests print their own timings and do not write incidents. Prior releases kept only the final result, so historical failures have no stage data.
 - For a single public IP block on 443 with no attached rule, the app checks for one permanent passive deny created within one second for the exact executable and port. Recognized npm or Python registry names give a tentative package hint. Only the category goes to Halogen. The hint cannot create an offer, restore a permission or silence an incident. A Node.js label does not identify the calling script. Use `luluctl check node` to review retained events.
 - Corroborated manual rules and remembered choices stay quiet without a model call. A rotating IP with the same permanent DNS rule retains the decision. An unanswered unverified question for the identical scope is not reissued while open. A verified executable with only a narrowly recognized passive diagnostic endpoint can be recorded locally when the model selects record. A name hint or mixed service evidence cannot do this. A single inconclusive IP or unknown service can wait for another attempt for up to ten seconds after classification. A repeat ends observation early.
+- With a configured decision model and the default `--unknown observe`, a shared interpreter with an ad hoc signature can generate a burst of unrelated web retries. If LuLu automatically blocks three distinct domain names on port 443 within two seconds of an incident from that executable, eligible unidentified web traffic stays in `review list` as `web_batch`. A numeric peer alone never counts as a site. Exact retries stay grouped for up to 20 seconds from the first block. A short wait of up to four seconds plus scan cadence covers split scans. A batch does not identify a script or prove a connection is safe. The blocks remain in effect. Use `luluctl check Python --hours 1` for local diagnosis or `luluctl config set --unknown ask` to opt out. Functional signals, package hints, enrolled service matches, prior directory evidence and classification failures remain on their normal paths.
 - `check` reads retained LuLu block records for 1–24 hours and current permanent rules. It compares normalized exact app or executable names, displays public service labels, separates current rules from earlier blocks and does not require a running monitor. A missing entry cannot prove network success. Signature verification checks current code identity only. A query does not change rules, contact the target, send a DM or run a model. A missing, inaccessible or oversized snapshot returns a diagnostic.
 
 ### Optional OpenAI BYOK fallback
 
-With automatic model selection with Apple enabled, the app tries Halogen once. A timeout or transport failure can go to the Mac. If that attempt is also unavailable, a separately enabled third provider may classify fixed facts. A valid decision to review ends the chain. The service policy stops on authentication, schema or model identity errors. OpenRouter receives only generic app class, signature status, service type and repetition. It receives no names, network addresses, ports, paths or log excerpts. This fallback cannot authorize a restoration or override a manual decision.
+With automatic model selection with Apple enabled, the app tries Halogen once. A timeout or transport failure can go to the Mac. If that attempt is also unavailable, a separately enabled third provider may classify fixed facts. A valid decision to review ends the chain. The service policy stops on authentication, schema or model identity errors. OpenRouter receives only fixed categories for application class, signature status, service type, task purpose, operation and repetition. It receives no names, network addresses, ports, paths or log excerpts. This fallback cannot authorize a restoration or override a manual decision.
 
 **Before enrollment**, check the [OpenAI provider settings](https://openrouter.ai/settings/integrations/openai) for the workspace used by the configured `OPENROUTER_API_KEY`. Require a prioritized provider key and forbid shared capacity for all applicable models. [OpenRouter's workspace setting](https://openrouter.ai/docs/guides/overview/auth/byok) enforces this billing policy before the request. A response check alone cannot prevent a charge if the workspace setting changes. Turn this option off before changing the workspace or provider settings.
 
+The [Decisions API](https://openrouter.ai/docs/guides/features/decisions) can be used **inside the last fallback only**. Keep the existing primary and local checks. After checking the workspace's no-shared-capacity setting, opt in with the following commands.
+
+```sh
+luluctl model confirm-openai-byok --model openai/gpt-6-luna-decisions-20261006
+luluctl config show
+```
+
+This sends a synthetic billable test. The decision route calls `/api/v1/decisions` with a closed set of choices and checks the probability distribution, selected model, OpenAI provider and BYOK receipt. If the selected option has probability at least 0.85 it is final. A valid but less confident result triggers one additional billable low-reasoning `openai/gpt-5.4-nano` classification under the same provider restrictions. This threshold is a local policy choice. Errors and invalid receipts never count as uncertainty. Neither call can choose an endpoint or change a rule. A completed review from Halogen or the on-device service classifier stops before this fallback.
+
 Run `luluctl model confirm-openai-byok` (optionally with `--model openai/gpt-…`) to make one billable synthetic request using `openai/gpt-5.4-nano` by default. The app pins the OpenRouter credential fingerprint only after a successful OpenAI response with `usage.is_byok` true. Only OpenAI is selected, provider fallback is disabled and data collection is denied. The helper rejects a changed credential. Missing BYOK evidence or a mismatched model or provider disables the enrollment. Use `luluctl model status` to inspect and `luluctl model disable-byok` to withdraw consent. The ordinary monitor probe does not call OpenRouter.
 
-## Verified services for a new app · Preview 0.16.0
+## Verified services for a new app · 0.16.1
 
 `luluctl services enable` opts in to new persistent grants. It requires the installed supervisor, armed recovery and a configured decision endpoint. Check `luluctl services status` for the enable time, restart availability, recent incident prefixes, service classes and outcomes. Use `luluctl review show ID --names` locally for context. `luluctl services off` stops new grants and cancels pending work before application. Previously granted permissions remain in LuLu.
 
@@ -163,13 +177,86 @@ The first blocked request can fail. For Internet services, on a fresh block afte
 - A newly installed main application in Applications must pass strict code verification and Gatekeeper. The local check reads purpose-specific signed HTTPS settings such as a [Sparkle update feed](https://sparkle-project.org/documentation/customization/), API or sign-in URL. A signed web credentials association can identify sign-in. An embedded exact origin can also qualify when a functional subdomain and bundle identifier correspond.
 - For a registry, require the development-tool category or an exact embedded HTTPS origin. Standalone binaries in supported tool locations also need a Developer ID signature and an embedded registry origin. Registry examples include [npm](https://docs.npmjs.com/cli/v11/using-npm/registry/), [PyPI](https://docs.pypi.org/api/index-api/), [NuGet](https://learn.microsoft.com/en-us/nuget/api/overview) and the [Go proxy](https://go.dev/ref/mod). See [the policy](src/service_policy.py) for exact hosts and exclusions. No app-specific registration is required.
 - Halogen receives fixed category, signature, service and repetition indicators. Only an `expected` vote can proceed. With Apple enabled and Halogen on auto, a transport failure or busy server triggers one structured, on-device service classification. Only a functional match qualifies (`apple-service`). The worker never substitutes an Apple decision for a remote review vote, authentication error or malformed reply. Pinned models do not fall back. The coordinator still checks the full original rule, signing identity and purpose. An ambiguous match, failure of all eligible models or missing proof leaves the connection for ordinary review. A duplicate numeric and named observation with the same verified rule, signature, executable fingerprint and service proof can share one open decision. The model cannot provide command arguments, app names or endpoints. A successful automatic grant sends no approval DM.
-- The Mac must accept a restart warning. For a verified new service, cancel with `luluctl services off` during the configured warning (six seconds by default). The coordinator collects up to eight independently qualified services, rechecks live evidence and previews every append on a private archive copy. One batch uses at most one LuLu restart. Filtering can briefly stop. The shared six-hour unattended restart guard still applies. A busy guard sends new cases to review. Uncertain writes or filter startup lock further writes for inspection. Check `luluctl repair status`. Readback confirms rule and filter state only. Retry the interrupted operation if the app did not retry.
+- The Mac must accept a restart warning. For a verified new service, cancel with `luluctl services off` during the configured warning (six seconds by default). The coordinator collects up to eight independently qualified services, rechecks live evidence and previews every append on a private archive copy. One batch uses at most one LuLu restart. Filtering can briefly stop. During a short restart interval the coordinator holds eligible services for a fresh check. An expired approval cannot authorize a restart. Uncertain writes or filter startup lock further writes for inspection. Check `luluctl repair status`. Readback confirms rule and filter state only. Retry the interrupted operation if the app did not retry.
 
 For Internet services the exact grant covers the signed identity, including matching copies and future uses of that executable, for that host on port 443. The writer does not restrict protocol, HTTP method, URL path or calling script. Publisher declarations and service categories cannot establish the safety of all traffic or packages. To undo a grant, turn the feature off and remove the matching appended allow in LuLu. A private pre-batch snapshot is retained under the app state directory as `services-before-<digest>.plist`. Compare later changes before restoring any archive. Disable the feature before restoring a previous supervised bundle. Keep the state database and existing launch configuration.
 
 New incidents wake the review worker immediately, and a verified decision wakes the coordinator. A numeric peer with independently confirmed service evidence skips the extra heuristic lookup. The final check reads a bounded log window covering the oldest pending incident plus five seconds. Existing permit restoration and Homebrew migration keep their 20-second warning.
 
 For committed batches, `luluctl services status` shows durations in milliseconds. `review_ms` runs from the first observed block to queueing, `notice_ms` covers queueing to the warning, `preflight_ms` covers final checks after the warning expires, and `commit_ms` includes the write and readback attempt. `total_ms` includes the elapsed warning time. Late arrivals can share a partially elapsed warning. Check the outcome separately. Earlier records have null durations.
+
+### Restart protection
+
+A successful change no longer prevents unrelated changes for six hours. Each completed LuLu restart starts a **10-second minimum interval**. The coordinator permits **at most three restarts in a rolling minute** across owner approvals, automatic repairs, verified service grants and Homebrew migrations. A batch consumes one slot regardless of rule count. Cancelled notices consume no slots. The existing warning period still applies.
+
+Use `luluctl services status` to check `restart_available`. Both that command and `luluctl repair status` show `restart_wait_seconds`, `restarts_in_window` and `restart_guard` (`ready`, `spacing`, `burst` or `locked`). Wait times describe the timer only. An active operation or uncertain result can still prevent changes. The monitor's own crash protection is separate.
+
+A verified service queued during spacing waits only while its evidence can remain fresh. The coordinator revalidates the PID, rule and policy after waiting. A changed filter, stale evidence, disconnected caller or new manual block can cancel the operation. Explicit clicks are never replayed. The same attempted connection remains protected even after the timer expires. If a confirmed rule is blocked again, only that connection stops. If a write was interrupted or the filter cannot be confirmed, inspect LuLu before resuming any changes. Existing records and unexpired timers survive the upgrade. Never clear the database to skip a lock.
+
+The standalone writer enforces the bounds independently under its file lock. On upgrade, run `luluctl permissions install` to replace an older writer, then check `luluctl setup`. The writer honors the last 60-second lock from the previous version. The CLI rejects mismatched writer code.
+
+Fixtures cover an unrelated grant during the gap, revalidation of a changed rule, one restart for two services, a fourth restart refused across database reopen, an expired neighbor and a failed filter check. Process changes and network responses were simulated.
+
+### Automatic agent attribution for new projects
+
+Enable once per account after installing the bundle. No project enrollment or project file is required. Automatic discovery, shell integration and instruction context default to off.
+
+```sh
+luluctl tasks auto on
+luluctl tasks shell on
+# Restart the luluctl monitor once if already running. For a managed checkout:
+make stop && make start
+# Start a new agent shell.
+luluctl tasks status
+luluctl review show INCIDENT
+```
+
+- **Attribution.** Live LuLu PID hints must pair with the ordinary block on the same boot, extension and thread within 250 ms. The event reader only observes. The coordinator checks the process start, owner, executable, work directory and signed Codex or Claude ancestor. Missing, stale or ambiguous evidence cannot qualify. A local review shows the agent, a sanitized directory label and an observed operation. This describes a network operation, not the user's private prompt.
+- **Short jobs.** `tasks shell on` adds a marked block to the account’s `~/.zshenv`. A new zsh whose immediate parent matches a supported Developer ID and executable identifier prepends the bundled Python startup zip to its inherited `PYTHONPATH`. It chains the existing sitecustomize module. Other independently launched shells do not opt in. Descendants of opted-in shells can inherit the adapter. Isolated interpreters, other shells, different network stacks or programs that clear the environment may miss this path.
+- **Public reads.** The adapter handles a direct verified-TLS GET via standard Python HTTPSConnection (including urllib), port 443, with restricted headers and path, no query or body. It sends a hostname digest, a digest of the requested host and path, the calling line number and status bytes over an owner-only socket. Existing shells with the older adapter need a fresh start to provide call-site evidence. The monitor verifies the kernel peer PID, signed ancestry, matching LuLu flow, Homebrew bottle and exact deny. For an initial numeric passive verdict, one matching new automatic rule within one second and the same requesting process and hostname digest are required. No inference from IP alone. The adapter can reconnect once before any HTTP bytes are sent, only after filter and rule readback. It never replays an HTTP response or retries a TLS verification failure. Without confirmation the original failure propagates. Waiting for a decision can extend a connect timeout.
+- **Other live Python jobs.** Without a socket, a still-running agent child can qualify only for a single unambiguous direct literal read with a matching named deny and observable result use, or a supported package lookup at the official registry. The caller handles retries. A Python script launched from outside the signed agent chain cannot qualify this way.
+- **Scope.** A configured writer, armed service policy, fresh independent evidence, a positive model decision and a free restart guard are required. Manual denies win. Concurrent ambiguous requests stop. Restart notices, spacing and existing service restrictions still apply. A grant covers **every script using that Python installation at the exact hostname and port**, including future requests to other paths. The agent and its scripts are trusted to report request metadata honestly. Signed ancestry cannot establish the safety of arbitrary project code or the content of encrypted traffic. Keep automatic services off for untrusted work.
+- **Turn off.** Run `luluctl tasks instructions off`, `luluctl tasks shell off` then `luluctl tasks auto off` before uninstalling. Start fresh shells to discard inherited environment and restart the monitor to drop PID hints. Previously applied firewall rules remain available for separate review. `luluctl services off` stops all service grants.
+
+**Optional Codex instruction context.** After enabling the signed shell adapter, run `luluctl tasks instructions on` and start a new Codex shell. Inspect `luluctl tasks status` for the `instructions` flag. The evidence field for a matched read ends with the local purpose, such as `_research`, `_retrieve`, `_validate` or `_test`. Use `luluctl tasks instructions off` to stop reading session context.
+
+For directly invoked Codex Python scripts, the adapter adds a digest of the thread identifier. The monitor requires a single matching owner-controlled session file held open by the signed agent ancestor. It checks the session header and reads lifecycle events and user items from the last 4 MiB for the active turn, with a 30-minute freshness limit. Original instructions and follow-up constraints are checked locally. Only the relevant text is sent by standard input to the on-device Foundation Models classifier. The decision provider gets a fixed category alongside the observed data dependency. The monitor keeps only a transient fingerprint for revalidation. A changed turn, missing context, ambiguous purpose or missing local classifier cannot authorize these script reads. A separate project enrollment, package-manager policy, or another agent's existing workflow has no access to this Codex context.
+
+This relies on the local Codex session format and the inherited thread identifier. It cannot protect against a malicious same-account process or fabricated client metadata. Only use this with trusted jobs. The task analysis supplements the ordinary code, process, rule and destination checks. It never authorizes access by itself.
+
+**Matching a live request.** When the live stream explicitly emits an empty boot UUID, the reader uses the kernel's boot session UUID. The durable record must match the same boot, exact Mach tick and app. The two reported wall times may differ by at most 20 ms. Resolver hints on port 53 cannot identify a web request. Repeated blocks for one tracked socket share an incident. Grouping never authorizes a rule.
+
+**How a new destination is assessed.** The monitor checks the signed agent chain, the exact Homebrew executable and the LuLu deny. For a directly invoked Python file in the project, it parses up to 256 KiB locally without executing the code. It traces the actual GET through the program to output or an assertion. For example, a script reading two public resources but printing a value derived only from the second supplies no result evidence for the first. With the adapter, both the caller line and the digest of the exact host and path must match. The monitor rechecks the script, requesting process and decision evidence before applying a rule. There is no documentation-specific lookup or project enrollment.
+
+**What the model sees.** The model assesses whether that input is necessary for the observed operation. The local classifier can distinguish field extraction, content verification, aggregation and reading. The model may veto an otherwise eligible request. Remote providers receive fixed categories without the hostname, URL, script, prompt, headers or response. The on-device Apple fallback can also receive the validated hostname over standard input when it fits the local input limit. No hostname is added to the model trace. Inspect `luluctl tasks status` for the local operation, evidence, model vote, rule outcome and HTTP retry status.
+
+**Limits.** Supported shapes include direct module-level calls, constant assignments, bounded literal loops, simple context managers and straight-line reads. Computed URLs, untraceable branches, stdin programs, nested functions and other runtimes may have no eligible evidence. A static dependency describes what the executing program does with a response. It cannot prove the user's original goal, the operator of a site or the safety of the program. With instruction context off, the reader never inspects a conversation. Do not enable automatic grants for untrusted projects.
+
+**Slack reviews.** With decision routing enabled, up to eight pending reviews without permission offers can share one owner DM within 90 seconds. The monitor edits the message for the same job, or the same runtime for unattributed web events. Each row has independent keep and dismiss actions. Permission offers stay separate. A named passive deny and a matching public peer can make a filtered hostname visible in the review. They do not create a permission offer by themselves.
+
+**Verification.** Run `make test` on macOS with Apple Silicon Homebrew Python. Fixtures cover a fresh project with no enrollment, an initial numeric block, mismatched PID and destination, changed ancestry, manual-rule protection and the startup zip's retry behavior. The rule writer, network responses and decision votes in these tests are simulated. Before relying on unattended recovery, inspect `tasks status` in a new agent shell and verify a naturally occurring deny, the resulting service state and the caller's HTTP result separately. A listening socket alone does not confirm a firewall change.
+
+### Optional pinned project compatibility
+
+For an explicitly pinned project, the older public-read adapter remains available. Avoid running both adapters on a single request. Remove the per-project adapter and its enrollment when switching to automatic discovery.
+
+1. Copy [the Python adapter](examples/luluctl_task.py) to the project root. In the project's trusted request function use `luluctl_task.open_get(opener, request, timeout)` where you would use `opener.open(request, timeout=timeout)`. Keep the existing redirect and rate limit policy. Use a non-redirecting opener for public reads. Run the client from that project root.
+2. Register a named task with the signed agent executable, Homebrew Python formula, request module and exact public URLs. Pass `--url` once per intended listing. The CLI checks the official bottle at enrollment. Task and agent labels are local. Only enroll public, static URLs without credentials, query strings or fragments.
+
+```sh
+luluctl tasks add listings --project "$PWD" --source traffic.py \
+  --agent /Applications/Example.app/Contents/MacOS/Example \
+  --formula python@3.13 --url https://news.example.org/charts
+luluctl tasks status
+luluctl review show INCIDENT
+luluctl tasks remove listings
+```
+
+3. The managed monitor accepts URL digests through an owner-only Unix socket. It reads the connecting PID from macOS and compares the executable, working directory, process start times, signed ancestor, Python binary and pinned local code with enrollment. Concurrent matches are ambiguous. This proves process ancestry and local file identity, not the semantic intent of every line of Python. The adapter reports the request. A process already controlling the enrolled agent or login account is inside the trust boundary.
+4. A fresh, matching automatic LuLu block, a failed request, a verified public HTTPS destination, an affirmative decision model vote and the normal service policy are all required. Existing manual decisions, review-only policy, restart locks, missing proof or an offline monitor cannot authorize a grant. Revalidation runs before committing. The monitor warns before a single batched restart. The adapter retries once after rule readback and filter confirmation. If automatic processing stops, check `luluctl tasks status` for the task, service stage and retry result. A failed restart notice (`notice_failed`) or an active restart guard (`guard`) leaves the rule alone without asking the owner to make a network decision. It never retries an HTTP refusal or POST. `http_ok` means a 2xx response at the requested URL. It does not prove that the application parsed the response.
+5. LuLu grants the exact **Python installation, hostname and port 443**. All scripts using that installation can reach that host, including other paths on it. Removing a task stops future decisions and does not revoke existing rules. Review those separately in LuLu. Re-enroll after changing the pinned code or Python installation. Use `luluctl services off` to stop all service grants.
+
+The standalone privileged writer retains its fresh-rule limit. An old passive rule still requires separate review.
 
 ## Review existing permissions
 
@@ -202,7 +289,7 @@ The worker checks the active Homebrew opt links every four seconds and waits for
 
 The worker supports the arm64_golden_gate catalog format. It downloads nothing. A foreign tap, source build, missing or outdated catalog, missing bottle, changed permissions, new manual policy or unsupported scope prevents automatic migration. Unsupported changes get up to three read-only checks per observed version per monitor run. They remain visible in status and ordinary block review still applies. There is no periodic permission sweep.
 
-The monitor batches verified upgrades, uses the existing restart lock and six-hour quiet period, and requires a Mac warning and acknowledgement of any configured DM before a 20-second cancellation window. Use `luluctl brew off` before writing starts to cancel. It checks the package and rules again, previews changes on a private copy and preserves only the same address and port scopes. An applicable old block is carried forward as an explicit block before the allow. Old permits are disabled. A new passive block can be retired only with a fresh matching LuLu event inside the old scope. Direct manual denies remain protected. A single restart applies the batch. The monitor waits for the new extension’s filter start record and verifies the process again before reporting success. If the rules are confirmed but that record is unavailable, history records `filter_unconfirmed` without repeating the restart. Uncertain writes latch the existing failure lock. The history records attempts and no attempted package version is automatically applied twice.
+The monitor batches verified upgrades, shares the restart lock with service grants and repairs, and requires a Mac warning and acknowledgement of any configured DM before a 20-second cancellation window. Use `luluctl brew off` before writing starts to cancel. It checks the package and rules again, previews changes on a private copy and preserves only the same address and port scopes. An applicable old block is carried forward as an explicit block before the allow. Old permits are disabled. A new passive block can be retired only with a fresh matching LuLu event inside the old scope. Direct manual denies remain protected. A single restart applies the batch. The monitor waits for the new extension’s filter start record and verifies the process again before reporting success. If the rules are confirmed but that record is unavailable, history records `filter_unconfirmed` without repeating the restart. Uncertain writes latch the existing failure lock. The history records attempts and no attempted package version is automatically applied twice.
 
 The private state directory holds the before-batch archive named `brew-before-<id>.plist`. For rollback, stop future transfers, compare the current rules against the relevant backup, verify which version is still installed, and restore only the affected permissions and exceptions. Do not restore an unrelated snapshot over newer edits. The monitor does not install or roll back Homebrew packages.
 
@@ -216,7 +303,7 @@ The first lines identify the app, the executable that made the connection and it
 
 **App names on Mac.** Some iOS apps run through a temporary wrapper with a short internal name. The owner card uses the localized name when the logged wrapper and exact rule records point to one bundle identifier and macOS finds a single matching installation with the expected executable. Display formatting preserves spaces, Korean text and title punctuation. The original paths and rule identities remain unchanged. If the match is ambiguous, the card falls back to the available short name.
 
-**First encounter.** No registration is needed. In Apple-only mode, the first question goes out while analysis runs. For an unfamiliar app, the Mac looks for its display name, declared category, helper status and code signature. For a standalone executable, it checks process names and start times without reading arguments. A single matching process that predates the event can suggest a parent app. The block record has no reliable caller ID. If several copies are running or the process has exited, the caller can remain unknown.
+**First encounter.** No registration is needed. In Apple-only mode, the first question goes out while analysis runs. For an unfamiliar app, the Mac looks for its display name, declared category, helper status and code signature. Outside opt-in agent discovery, standalone attribution checks process names and start times without reading arguments. A single matching process that predates the event can suggest a parent app. The block record has no reliable caller ID. If several copies are running or the process has exited, the caller can remain unknown.
 
 The optional on-device model can classify filtered app and executable names, a possible parent and a verified signing identifier. A host label such as `login` or `sync` is a clue. In Apple-only mode, luluctl uses the classifications to describe what the app might do, why it might connect and what symptom to check. The open card distinguishes declared categories from guesses and shows the explanation above the counts. An inferred role cannot change the buttons, suppress a question or authorize a connection.
 
@@ -241,7 +328,7 @@ The installed monitor uses an OS log stream to wake the snapshot reader. Only a 
 
 **When Allow is missing.** A first block can show an IP address while the stored rule names a domain. Retry the same operation in the app. For a delivered, unanswered question, a new matching block can identify the rule. The monitor checks recent attempts observed since startup, within the original owner window. It rechecks the sender, boot, executable, peer, exact rule and eligibility before editing that same DM. A confirmed edit replaces the old buttons with new ones and records the offer. An unrelated retry, a closed question or a missed deadline cannot authorize anything. The monitor never generates network traffic for this check.
 
-**Several approvals at once.** The first accepted click claims the restart before the warning goes out. A conflicting approval is cancelled with an explanation. Each request is tied to the original filter process and rule snapshot. After a verified restart, a 60-second minimum interval survives monitor restarts. A click during that interval receives a retry time when the original offer still verifies. An invalidated offer needs a fresh review. No deferred approval runs at the end of the interval. The existing six-hour restriction on unattended recovery still applies. Use `luluctl repair status` to see `restart_wait_seconds`.
+**Several approvals at once.** The first accepted click claims the restart before the warning goes out. A conflicting approval is cancelled with an explanation. Each request is tied to the original filter process and rule snapshot. After a verified restart, the spacing and burst limits survive monitor restarts. A click during that interval receives a retry time when the original offer still verifies. An invalidated offer needs a fresh review. No deferred approval runs at the end of the interval. Use `luluctl repair status` to see `restart_wait_seconds`.
 
 | Owner action | Effect |
 | --- | --- |
@@ -257,11 +344,11 @@ The supervisor re-reads the incident from Unified Log and checks the signed send
 
 Slack must confirm the warning update on the same DM. The coordinator verifies the native warning submission and proceeds immediately after a direct owner click. There is no cancellation countdown on this path. It then uses the bundled writer to append one exact user allow to that signing key. LuLu 4.6.0 uses the last exact match in its item rule array. The earlier passive deny remains intact. The permission covers that signed identity, including matching app copies and subsequent connections to that endpoint, without a protocol restriction. The supervisor verifies the append, requests one reload and checks the rule order and signed filter after restart. Filtering may briefly stop. As soon as the signed filter and rule pass readback, the card tells the owner to retry. The final verdict replaces that status after observation in the same DM. A failed final update can leave the warning visible, so check `luluctl repair status`. No retries. To undo the permission, disarm, compare the corresponding backup and remove only the new user allow in LuLu.
 
-The restore button is bound to a digest of the original rule archive, rule ID, connection identity and extension process. The supervisor independently matches the original event again. It checks the deadline, current armed policy, completed reviews, existing permission, signature, cooldown and prior attempts. Only the explicit owner decision can proceed after a model recommended keeping a block. On new restore cards the same-message advance warning and native warning still apply. Unattended restoration has a 20-second cancellation delay. Verified services use the configured warning interval. The Slack callback cannot supply a destination or invoke the writer. Stale requests cannot create an exception. Check `repair status` if an update fails.
+The restore button is bound to a digest of the original rule archive, rule ID, connection identity and extension process. The supervisor independently matches the original event again. It checks the deadline, current armed policy, completed reviews, existing permission, signature, restart timing and prior attempts. Only the explicit owner decision can proceed after a model recommended keeping a block. On new restore cards the same-message advance warning and native warning still apply. Unattended restoration has a 20-second cancellation delay. Verified services use the configured warning interval. The Slack callback cannot supply a destination or invoke the writer. Stale requests cannot create an exception. Check `repair status` if an update fails.
 
 ## Automatic restoration and rollback
 
-Automatic restoration requires an armed baseline, a configured decision endpoint and a positive second check from Apple. Both checks can veto. Only fresh automatic denies under existing permanent signed permissions qualify. The monitor requires an accepted Mac warning and, if a DM is configured, an acknowledged advance message. Run `luluctl repair off` during the 20-second warning to cancel. Native submission does not prove the banner was visible. Automatic restoration and migration share the six-hour quiet period. Manual confirmation cannot override a failed or in-flight attempt.
+Automatic restoration requires an armed baseline, a configured decision endpoint and a positive second check from Apple. Both checks can veto. Only fresh automatic denies under existing permanent signed permissions qualify. The monitor requires an accepted Mac warning and, if a DM is configured, an acknowledged advance message. Run `luluctl repair off` during the 20-second warning to cancel. Native submission does not prove the banner was visible. Automatic restoration and migration share the same restart limits. Manual confirmation cannot override a failed or in-flight attempt.
 
 The writer saves a private root-owned snapshot under `/private/var/db/luluctl/before-<digest>.plist`, atomically replaces the default archive and requests a single restart of the verified extension. It cannot coordinate with unrelated editors. Do not use another editor during application. The CLI reopens the GUI, verifies the active signed extension and rule, and watches natural verdicts for up to 20 seconds. `readback_only` means an actual allow remains unconfirmed. `allowed_observed` means LuLu recorded a matching allow. A failed or interrupted apply may have changed the archive. Inspect LuLu and `repair status` before taking further action. Never delete the incident database to defeat a lock.
 
@@ -272,7 +359,7 @@ To withdraw access, run `luluctl services off`, `luluctl brew off` and `luluctl 
 Use macOS with Python 3.11+ and SQLite. For the desktop bundle use macOS 26+ with the corresponding Apple Command Line Tools and Swift SDK. The parser targets LuLu 4.6.0. LuLu must already be installed separately.
 
 ```sh
-git clone --branch feature/verified-services https://github.com/jaeiclee/luluctl.git
+git clone --branch v0.16.1 https://github.com/jaeiclee/luluctl.git
 cd luluctl
 make test
 ./luluctl doctor
@@ -293,13 +380,30 @@ Choose either Homebrew or the checkout installation below. Do not run both servi
 ```sh
 brew tap jaeiclee/luluctl https://github.com/jaeiclee/luluctl.git
 brew install jaeiclee/luluctl/luluctl
+luluctl setup
 luluctl doctor
 luluctl notifications enable
 brew services start jaeiclee/luluctl/luluctl
 luluctl events status
 ```
 
-Review the [formula](Formula/luluctl.rb) when Homebrew asks about trusting a third-party formula. Stop with `brew services stop jaeiclee/luluctl/luluctl` before uninstalling. The formula definition and source checksum have been checked. A clean Homebrew installation on a second Mac still needs validation.
+Review the [formula](Formula/luluctl.rb) when Homebrew asks about trusting a third-party formula. Stop with `brew services stop jaeiclee/luluctl/luluctl` before uninstalling. The formula builds the app under the active keg and uses `monitor --managed`. The optional Slack SDK is not included. Use the checkout installation with a persistent virtual environment for Slack.
+
+For an existing tap, stop the old service if running before upgrading. Check `command -v luluctl` for a shadowing user-local command. Keep one installation active. The two installation methods share a private state directory.
+
+```sh
+brew services stop jaeiclee/luluctl/luluctl
+brew update
+brew upgrade jaeiclee/luluctl/luluctl
+luluctl --version
+luluctl setup
+luluctl doctor
+# Only if you want the background monitor
+brew services start jaeiclee/luluctl/luluctl
+luluctl events status
+```
+
+Before switching installation methods, disable any shell integration with `luluctl tasks shell off` in the original installation. To roll back, disarm and remove any installed writer as described above, stop the service and uninstall the formula. A previous tag can be built in a separate checkout. Preserve a backup of private state before upgrading. Older releases may not understand newer state.
 
 ## Install desktop alerts from a checkout
 
@@ -329,7 +433,7 @@ Run `luluctl monitor --history` to see up to 256 transitions in chronological or
 - A transient log read failure waits 2, 5, 15 and 30 seconds between attempts. A completed ingestion restores the full retry allowance. A failed snapshot cannot advance the cursor. Previously committed pending desktop notifications can still be delivered within the freshness window.
 - macOS supervises this single job with `KeepAlive.SuccessfulExit=false` and a 10-second launch throttle. The signed launcher counts starts on disk before entering Python. After the initial run and three replacement workers, a final guard invocation records the stop, requests one local alert and exits successfully without running the monitor. This also covers a missing Python interpreter. A damaged or unwritable guard stops startup.
 - Ten minutes of successful scans with no gap longer than 15 seconds restore the allowance. A completed monitor restart never issues a firewall reload. Existing decision, delivery, rule reservation and deduplication records stay in place. A gap over 120 seconds is reported. Older traffic is not replayed.
-- If `monitor.stopped` is true, inspect the last error and `luluctl doctor`. Resolve the cause before running `make stop` and `make start` from the supervised checkout. A deliberate start resets the guard. Avoid deleting the incident database.
+- If `monitor.stopped` is true, inspect the last error and `luluctl doctor`. Resolve the cause before running `make stop` and `make start` from the supervised checkout. A deliberate checkout start resets the guard. For Homebrew, stop the service, run `luluctl monitor --reset-guard` once after fixing the cause, then start the service. This command accepts only a latched stop and leaves the service stopped. Avoid deleting the incident database.
 
 ## Optional Slack delivery
 
@@ -431,7 +535,7 @@ Check a fresh event in `review list` and confirm the app, signing identifier, de
 
 `make test` builds the portable zipapp and exercises synthetic records through the CLI. Tests include bursts of 240, same-name executables, restarts, overlap, stale history, denied access, corruption, redaction, atomic rollback, concurrent claims, retry limits, receipts and notification routing. Fixtures use `--fixture-stdin` and cannot post desktop alerts. No live traffic is generated. `make bundle` additionally compiles the macOS entry point and renders the icon.
 
-Preview verification on macOS with LuLu 4.6.0 used a clean source export and temporary home. All 207 tests passed without skips. The installed launcher passed signature verification, detected the running filter in read-only checks, handled local policy and model configuration, and served four MCP tools. System Python and the build interpreter produced identical bytes on a synthetic grant. A temporary installation rehearsal validated the sudoers fragment with `visudo`, checked file modes and exercised removal using a simulated owner. Writer tests used temporary archives with process operations mocked.
+Preview verification on macOS with LuLu 4.6.0 used a clean source export and temporary home. The installed launcher passed signature verification, detected the running filter in read-only checks, handled local policy and model configuration, and served four MCP tools. System Python and the build interpreter produced identical bytes on a synthetic grant. A temporary installation rehearsal validated the sudoers fragment with `visudo`, checked file modes and exercised removal using a simulated owner. Writer tests used temporary archives with process operations mocked.
 
 Live administrator provisioning, Keychain writes, a real Slack round trip, automatic rule enforcement and restart behavior on a second Mac remain unverified. No real incident or firewall restart was generated for these checks.
 

@@ -221,6 +221,7 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.tick(),"filter_unconfirmed")
         self.assertIn("시작 기록 미확인",self.send.call_args.args[1])
         self.assertEqual(self.tick(),"filter_unconfirmed")
+        self.assertFalse(brew_apply.free(self.db,time.time()+120))
         self.assertEqual(self.restarts,1)
 
     def test_no_warning_no_write_no_repeat(self):

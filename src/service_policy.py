@@ -162,6 +162,9 @@ def examine(row,armed,since,now,raw,snapshot,ext):
     ev,=candidates
     require((ev.pid,ev.sender)==ext and ev.port=="443","not_https")
     rules=eligibility.decode(raw)
+    if ev.path.endswith("/Resources/Python.app"):
+        import agent_work
+        ev=agent_work.first_destination(row,ev,rules)
     # A numeric peer needs the exact name from a matching rule verdict,
     # possibly on a verified retry. A nearby timestamp alone is insufficient.
     host=ev.host
@@ -169,6 +172,10 @@ def examine(row,armed,since,now,raw,snapshot,ext):
     require(not any(r["path"]==ev.path and r.get("type")==3 and
                     (r.get("endpointAddr") in (host,"*") and r.get("endpointPort") in ("443","*"))
                     for r in rules),"prior_choice")
+    import tasks
+    task=tasks.match(ev,raw,armed,now,row)
+    if task:
+        return task
     require(any(r["path"]==ev.path and r.get("type")==4 and r["action"]==0
                 and r.get("endpointAddr")==host and r.get("endpointPort")=="443"
                 and not r["key"].startswith("/") for r in rules),"no_signed_rule")
@@ -215,7 +222,7 @@ def since(db):
 
 
 def assess(db,row,signal,context,now):
-    if (signal not in ("functional","unknown","numeric") or row["apple"]!="off"
+    if (signal not in ("functional","unknown","numeric","mixed") or row["apple"]!="off"
             or (context and context["state"] not in ("known","new","moved"))):
         return None
     start=since(db)
@@ -223,6 +230,8 @@ def assess(db,row,signal,context,now):
         return None
     import recovery
     match=inspect(row,recovery.active(db),start,now)
+    if (signal=="mixed" and (not match or match.role!="task_get")) or (match and match.role=="task_get" and context):
+        return None
     if context and context["state"]=="moved" and not (
             match and match.binding and match.plan.key==match.plan.evidence.path):
         return None

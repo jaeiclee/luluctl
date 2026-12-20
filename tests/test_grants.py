@@ -131,7 +131,7 @@ class Grant(unittest.TestCase):
             self.cli("_button",item)
             self.assertNotIn(20,[call.args[0] for call in time.sleep.call_args_list])
         self.assertEqual(actions,["add","reload","open"])
-        self.assertGreater(recovery.restart_wait(self.db,time.time()),50)
+        self.assertGreater(recovery.restart_wait(self.db,time.time()),recovery.RESTART_GAP-2)
         self.api.chat_postMessage.assert_called_once()
         self.assertEqual(self.api.chat_update.call_count,2)
         self.assertTrue(all(c.kwargs["ts"]==item["ts"] for c in self.api.chat_update.call_args_list))

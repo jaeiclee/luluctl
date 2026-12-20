@@ -1,6 +1,7 @@
 """App-owned notification policy. The model gets enums and returns one enum."""
 import errno
 import byok
+import task_intent
 import preferences
 import re
 import homelab
@@ -27,6 +28,9 @@ SERVICES = {"registry":"Official package registry for a verified development too
             "download":"Vendor download service embedded in the installed application."}
 SIGNALS = {
     **{"service_"+key:value for key,value in SERVICES.items()},
+    **task_intent.signals(),
+    "service_agent_package":"A signed coding agent started the verified Python interpreter to fetch a package from the official Python package registry. Shared runtime.",
+    "service_task_get":"Signed agent running an enrolled public listing GET from its verified project and Python runtime. Exact approved HTTPS destination. Other scripts using the same runtime can reach this host.",
     "service_home_web":"Verified browser or dedicated client using a registered private web service.",
     "service_home_api":"Verified client or approved runtime using a registered private application API.",
     "service_home_inference":"Verified client using a registered private inference service.",
@@ -46,6 +50,12 @@ QUESTION = ("Choose notify if a function might break, record if this is optional
             "or telemetry only, observe if the service is unidentified.")
 SERVICE_QUESTION = ("Choose expected if this verified service fits the app's function. "
                     "Choose review for unclear, unnecessary, diagnostic or suspicious traffic.")
+
+
+def question_for(signal):
+    if signal.startswith("service_input_"):
+        return task_intent.QUESTION
+    return SERVICE_QUESTION if signal.startswith("service_") else QUESTION
 
 
 def choices(signal):
@@ -144,7 +154,7 @@ def infer(cfg,signal,repeated,category="other",signature="unknown",stage=lambda 
         raise Problem("model_unavailable")
     facts=f"App class: {category}. Signature: {signature}. "
     facts+=SIGNALS[signal]+(" Repeated attempts." if repeated else " Single attempt.")
-    question=SERVICE_QUESTION if signal.startswith("service_") else QUESTION
+    question=question_for(signal)
     schema=dict(type="object",properties=dict(choice=dict(type="string",enum=choices(signal))),required=["choice"])
     payload=dict(model=model,messages=[dict(role="user",content=facts+" "+question)],max_tokens=32,temperature=0,
                  response_format=dict(type="json_schema",json_schema=dict(description=question,schema=schema)))
@@ -234,7 +244,7 @@ def isolated(cfg,facts,stage):
                 stage(line[6:])
     with tempfile.TemporaryDirectory() as cwd:
         try:
-            r=subprocess.run(cmd,input=json.dumps(facts).encode(),cwd=cwd,timeout=preferences.read()["timeout_ms"]/1000 if cfg["model"]=="auto" else 5,
+            r=subprocess.run(cmd,input=json.dumps(facts).encode(),cwd=cwd,timeout=2+2*preferences.read()["timeout_ms"]/1000 if cfg["model"]=="auto" else 5,
                              stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as exc:
             progress((exc.stdout or b"").decode(errors="replace"))
@@ -293,7 +303,7 @@ def on_device(signal,repeated,category,signature):
     return vote if vote in VOTES else "failed"
 
 
-def fallback_service(cfg,signal,repeated,category,model,vote,trace):
+def fallback_service(cfg,signal,repeated,category,model,vote,trace,*,task_host=None):
     # Never replace a remote review, invalid response or authentication failure.
     if (cfg.get("policy",preferences.DEFAULTS)["fallback"]=="off" or vote!="failed" or model!="unavailable" or not cfg.get("apple")
             or cfg["decision"].get("model")!="auto" or signal not in SIGNALS
@@ -306,9 +316,18 @@ def fallback_service(cfg,signal,repeated,category,model,vote,trace):
     if not binary.is_file():
         trace["issues"]+=",local/unavailable"
         return model,vote
-    facts=f"App class: {category}. Signature: verified. "+SIGNALS[signal]
+    facts=(task_intent.compact(signal) if signal.startswith("service_input_") else
+           f"App class: {category}. Signature: verified. "+SIGNALS[signal])
     facts+=(" Repeated attempts." if repeated else " Single attempt.")
     start=time.monotonic()
+    # Bind the local review to the real destination. Never modify the shared
+    # facts, trace or signal sent to external classifiers, even on timeout.
+    if task_host and signal.startswith("service_input_"):
+        import service_policy
+        if service_policy.host_ok(task_host):
+            local=f"{facts} Host: {task_host}"
+            if len(local)<300:
+                facts=local
     result=triage.run([binary,"_service"],facts,5)
     trace["elapsed_ms"]+=round((time.monotonic()-start)*1000)
     if result not in choices(signal):
@@ -483,6 +502,8 @@ def process(db,cfg,row):
     if item["total"]==1 and standing.resolved(db,row):
         return
     signal=item["signal"]
+    import agent_work
+    agent_work.record(db,row)
     import history_scope
     context=history_scope.incident(row)
     unfamiliar=bool(context and context["state"]!="known")
@@ -502,14 +523,24 @@ def process(db,cfg,row):
             return
         signature="verified"
     prompt="service_"+match.role if match else ("package" if hint else signal)
+    if match and match.role=="task_get":
+        import tasks
+        tasks.link(db,ident,match)
+        category="runtime"
+        prompt=tasks.prompt(match.binding)
     if match and match.role=="registry":
         import discovery
         if not discovery.bundle(match.plan.evidence.path):
             prompt="service_embedded_registry"
-    model,vote=decide(cfg["decision"],prompt,item["total"]>1,
-                      category,signature,trace=trace)
+    if prompt.startswith("service_input_") and prompt.endswith("_unclear"):
+        model,vote="local-instruction","review"
+        trace.update(attempts=0,elapsed_ms=0,issues="instruction/unclear",input_signal=prompt)
+    else:
+        model,vote=decide(cfg["decision"],prompt,item["total"]>1,
+                          category,signature,trace=trace)
     if match:
-        model,vote=fallback_service(cfg,prompt,item["total"]>1,category,model,vote,trace)
+        model,vote=fallback_service(cfg,prompt,item["total"]>1,category,model,vote,trace,
+                                    task_host=match.plan.evidence.host if prompt.startswith("service_input_") else None)
     options=cfg.get("policy",preferences.DEFAULTS)
     if (options["fallback"]!="off" and not match and vote=="failed" and cfg["apple"] and cfg["decision"].get("model")=="auto"
             and trace and cfg==triage.settings()):
@@ -550,7 +581,17 @@ def process(db,cfg,row):
         elif (result=="notify" and vote=="notify" and apple in ("verify","narrow")
               and current["signal"] in ("functional","dns")):
             result="candidate"
-        state={"service_pending":"service_pending","candidate":"candidate","record":"quiet","observe":"observing",
+        elif (result in ("notify","observe") and options["unknown"]=="observe"
+              and signature=="adhoc" and row["apple"]=="off" and not (context or match or hint)
+              and vote in ("notify","observe") and current["signal"] in ("unknown","numeric","mixed")
+              and db.execute("SELECT 1 FROM runtime_web WHERE id=?",(ident,)).fetchone()):
+            if routing.web_batch(db,row["app"],row["first"]):
+                result="web_batch"
+            elif time.time()<row["first"]+4:
+                result="web_wait"
+        if match and match.role=="task_get" and result=="notify" and preferences.permits(cfg,match.role):
+            result="task_stopped"
+        state={"task_stopped":"quiet","web_batch":"quiet","web_wait":"observing","service_pending":"service_pending","candidate":"candidate","record":"quiet","observe":"observing",
                "notify":"ask","expired":"expired"}[result]
         if trace:
             db.execute("""INSERT OR REPLACE INTO model_calls VALUES(?,?,?,?,?)""",
@@ -562,6 +603,8 @@ def process(db,cfg,row):
         db.execute("UPDATE routing SET state=?,changed=? WHERE id=?",(state,time.time(),ident))
         if state in ("quiet","expired"):
             db.execute("UPDATE incidents SET status=? WHERE id=?",(state,ident))
+    if match and match.role=="task_get" and state!="service_pending":
+        tasks.finish(ident,False)
     if state=="service_pending":
         triage.service_ready.set()
     if state=="ask":

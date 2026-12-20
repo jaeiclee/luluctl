@@ -30,6 +30,7 @@ def command(action):
         return homelab.command()
     recovery.installed()
     with spool.connect(triage.STATE,"desktop") as db:
+        db.executescript(recovery.TABLES)
         policy.install(db)
         if action=="enable":
             cfg=recovery.verified_config()
@@ -47,7 +48,8 @@ def command(action):
               review_ms,notice_ms,preflight_ms,commit_ms,total_ms
               FROM service_queue LEFT JOIN service_latency USING(id) ORDER BY changed DESC LIMIT 12""")]
         emit(kind="service_status",enabled=bool(start),since=start,armed=bool(recovery.active(db)),
-             notice_seconds=preferences.read()["notice_seconds"],restart_available=brew_apply.free(db,time.time()),recent=rows)
+             notice_seconds=preferences.read()["notice_seconds"],restart_available=brew_apply.free(db,time.time()),
+             **recovery.restart_status(db,time.time()),recent=rows)
         return 0
 
 
@@ -87,10 +89,28 @@ def verify(before,after,matches):
                 rule.get("protocol") is None,"grant_readback")
 
 
+def warning_text(role,delay):
+    purpose={"task_get":"에이전트 조회","home_web":"홈랩 웹","home_api":"홈랩 API","home_inference":"홈랩 AI",
+             "registry":"저장소","update":"업데이트","login":"로그인","api":"API","download":"다운로드"}
+    why=purpose.get(role,"서비스")
+    message=f"{why} 허용 · {delay}초 후 LuLu 재시작 1회 · 필터 일시 중단 · luluctl services off"
+    require(len(message)<=64,"notice_too_long")
+    return message
+
+
 def finish(db,ident,state):
     now=time.time()
     ok=state=="allowed"
     failed=state=="failed"
+    task=db.execute("SELECT 1 FROM service_queue WHERE id=? AND role='task_get'",(ident,)).fetchone()
+    if task and not (ok or failed):
+        # A notice delivery failure or a restart guard is not an owner decision.
+        db.execute("UPDATE service_queue SET state=?,changed=? WHERE id=?",(state,now,ident))
+        db.execute("UPDATE decisions SET outcome='task_stopped',changed=? WHERE id=?",(now,ident))
+        db.execute("UPDATE routing SET state='quiet',changed=? WHERE id=? AND state='service_pending'",(now,ident))
+        db.execute("UPDATE incidents SET status='quiet' WHERE id=?",(ident,))
+        db.execute("UPDATE reviews SET dm='quiet' WHERE id=?",(ident,))
+        return
     result="service_allowed" if ok else "service_failed" if failed else "notify"
     db.execute("UPDATE service_queue SET state=?,changed=? WHERE id=?",(state,now,ident))
     db.execute("UPDATE decisions SET outcome=?,changed=? WHERE id=?",(result,now,ident))
@@ -120,7 +140,8 @@ def recheck(db,rows,cfg,armed,start,expected,raw):
     for row in rows:
         if (row["policy"]!=triage.fingerprint(cfg) or not decision.service_model(cfg,row["model"])
                 or row["vote"]!="expected" or row["lane"]!="other"
-                or row["signal"] not in ("functional","unknown","numeric")):
+                or (row["signal"] not in ("functional","unknown","numeric")
+                    and not (row["signal"]=="mixed" and row["role"]=="task_get"))):
             continue
         match=policy.inspect(row,armed,start,time.time(),raw,snapshot,expected[1])
         if (not match or not preferences.permits(cfg,match.role) or match.proof!=row["proof"] or match.role!=row["role"]
@@ -142,10 +163,24 @@ def poll(db,armed,now,cfg):
     start=policy.since(db)
     token=digest("service:"+rows[0]["id"])
     with spool.transaction(db):
+        # Keep fresh approvals in the existing queue through a short spacing
+        # interval. Recheck everything, including the filter PID, on the next poll.
+        wait=recovery.restart_wait(db,now)
+        if wait and start and recovery.active(db)==armed and not recovery.blocked(db):
+            for row in rows:
+                if now+wait+delay>=min(row["queued"]+60,row["first"]+policy.FRESH_LIMIT):
+                    finish(db,row["id"],"guard")
+                    if row["role"]=="task_get":
+                        import tasks
+                        tasks.finish(row["id"],False)
+            return True
         if not (start and cfg.get("decision") and
                 recovery.active(db)==armed and brew_apply.free(db,now)):
             for row in rows:
                 finish(db,row["id"],"guard")
+                if row["role"]=="task_get":
+                    import tasks
+                    tasks.finish(row["id"],False)
             return False
         # Hold the same durable restart lock as Brew and owner actions during notice.
         db.execute("INSERT INTO repairs VALUES(?,?,?,'announcing','pending')",(token,token,now))
@@ -159,7 +194,10 @@ def poll(db,armed,now,cfg):
     def unchanged():
         for m in batch.values():
             ev=m.plan.evidence
-            if m.binding:
+            if m.role=="task_get":
+                import tasks
+                tasks.confirm(ev,m.binding)
+            elif m.binding:
                 import homelab
                 # Network checks must finish before interrupting the firewall.
                 proof=homelab.attest(ev,live=not marked)
@@ -201,9 +239,7 @@ def poll(db,armed,now,cfg):
         require(live(),"cancelled")
         require(all(r["policy"]==triage.fingerprint(cfg) and r["first"]>=start
                     and now-r["first"]<policy.FRESH_LIMIT for r in rows),"expired_review")
-        purpose={"home_web":"홈랩 웹","home_api":"홈랩 API","home_inference":"홈랩 AI","registry":"저장소","update":"업데이트","login":"로그인","api":"API","download":"다운로드"}
-        why=purpose[rows[0]["role"]] if len(rows)==1 else "서비스"
-        warning=f"검증된 {why} 허용 · {delay}초 후 LuLu 재시작 1회, 필터 일시 중단 · luluctl services off"
+        warning=warning_text(rows[0]["role"] if len(rows)==1 else None,delay)
         result="notice_failed"
         require(desktop.submit(token,warning)=="native","notice_failed")
         result="cancelled"
@@ -229,7 +265,7 @@ def poll(db,armed,now,cfg):
         if not marked:
             db.execute("DELETE FROM repairs WHERE ref=? AND state='announcing'",(token,))
         else:
-            db.execute("UPDATE restart_guard SET resume=? WHERE id=1",(time.time()+recovery.RESTART_GAP,))
+            recovery.record_restart(db,time.time())
         for row in rows:
             ident=row["id"]
             if marked and ident in batch:
@@ -243,6 +279,10 @@ def poll(db,armed,now,cfg):
                            (ident,*(max(0,round(t*1000)) for t in times)))
             elif db.execute("SELECT 1 FROM service_queue WHERE id=? AND state='pending'",(ident,)).fetchone():
                 finish(db,ident,"changed" if marked else result)
+    import tasks
+    for row in rows:
+        if row["role"]=="task_get":
+            tasks.finish(row["id"],marked and row["id"] in batch and result=="allowed")
     if result=="failed":
         desktop.submit(digest(token+"failure"),"서비스 허용 결과 불확실 · 자동 변경 중단, LuLu 규칙과 필터 확인 필요")
     return True

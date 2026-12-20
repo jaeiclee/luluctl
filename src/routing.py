@@ -18,6 +18,8 @@ def install(db):
     import decision
     service_policy.install(db)
     db.execute(decision.SCHEMA)
+    db.execute("CREATE TABLE IF NOT EXISTS agent_flows(id TEXT PRIMARY KEY, request TEXT UNIQUE, job TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS runtime_web(id TEXT PRIMARY KEY, site TEXT)")
     db.execute("""CREATE TABLE IF NOT EXISTS model_calls(
         id TEXT PRIMARY KEY, input_signal TEXT, attempts INTEGER, elapsed_ms INTEGER, issues TEXT)""")
     db.execute(SCHEMA)
@@ -79,6 +81,14 @@ def confirmed_denies(records):
     return verified
 
 
+def prepare(records,policy):
+    # Without a decision model or in ask mode retain the original grouping.
+    records=confirm_manual(records)
+    if policy.get("decision") and policy.get("policy",{}).get("unknown","observe")=="observe":
+        return records
+    return [replace(event,web_site=None) if event.web_site is not None else event for event in records]
+
+
 def confirm_manual(records):
     if not any(event.rule_ref or event.alias_ref for event in records):
         return records
@@ -107,6 +117,22 @@ def lane(db, event):
 def group(db, event):
     # A burst of intentional denies must never swallow a functional failure.
     kind = lane(db, event)
+    if kind=="other" and (event.web_site is not None or event.request_host):
+        import agent_work
+        flow=agent_work.flow(event)
+        if flow:
+            # A new socket cannot be swallowed by a previous IP-only question.
+            return db.execute("SELECT id FROM agent_flows WHERE request=?",(flow[0],)).fetchone()
+    web=kind=="other" and event.web_site is not None
+    if web:
+        # Exact retries only. Keep a later independent run visible.
+        prior=db.execute("""SELECT i.id FROM incidents i JOIN routing q USING(id)
+          JOIN decisions d USING(id) JOIN runtime_web w USING(id)
+          WHERE i.app=? AND q.scope=? AND q.state='quiet' AND d.outcome='web_batch'
+          AND w.site=? AND i.first BETWEEN ? AND ? LIMIT 1""",
+          (event.app,event.scope,event.web_site,event.at-20,event.at)).fetchone()
+        if prior:
+            return prior
     if event.signal == "diagnostic" and kind not in ("manual","muted"):
         quiet=db.execute("""SELECT i.id FROM incidents i JOIN routing q USING(id) JOIN decisions d USING(id)
           WHERE q.scope=? AND i.app=? AND q.state='quiet' AND d.outcome='record'
@@ -129,8 +155,9 @@ def group(db, event):
     # Preserve one outstanding question across upgrades. A legacy AI-only
     # quiet group must never absorb a newly observed unverified event.
     current = db.execute("""SELECT i.id FROM incidents i JOIN routing q USING(id)
-        LEFT JOIN decisions d USING(id)
+        LEFT JOIN decisions d USING(id) LEFT JOIN runtime_web w USING(id)
         WHERE i.app=? AND i.last>=? AND i.first<=?
+        AND (w.id IS NOT NULL)=? AND (w.id IS NULL OR abs(i.first-?)<=20)
         AND (q.lane=? OR (? IN ('other','unverified') AND q.state IN ('question','sending')
              AND q.lane IN ('other','unverified','telemetry')))
         AND (d.id IS NULL OR q.lane IN ('manual','muted') OR (d.signal='dns')=?)
@@ -139,14 +166,15 @@ def group(db, event):
         AND (q.state!='quiet' OR q.lane IN ('manual','muted'))
         ORDER BY (q.lane=?) DESC, i.last DESC LIMIT 1""",
         (event.app, event.at-spool.QUIET, event.at+spool.QUIET,
-         kind, kind, event.signal=="dns",
-         bool(kind=="other" and event.signal in ("functional","unknown") and service_policy.since(db)),
+         web,event.at, kind, kind, event.signal=="dns",
+         bool((web and event.web_site) or (kind=="other" and event.signal in ("functional","unknown") and service_policy.since(db))),
          event.scope,kind)).fetchone()
     if current:
         db.execute("""UPDATE decisions SET signal='mixed' WHERE id=? AND signal!=?
                      AND outcome IN ('pending','observe')""",(current["id"],event.signal))
         if db.execute("""UPDATE routing SET state='ask',changed=?
-                       WHERE id=? AND state='observing'""",(time.time(),current["id"])).rowcount:
+                       WHERE id=? AND state='observing'
+                       AND NOT EXISTS (SELECT 1 FROM decisions WHERE id=routing.id AND outcome='web_wait')""",(time.time(),current["id"])).rowcount:
             db.execute("UPDATE decisions SET outcome='notify' WHERE id=?",(current["id"],))
     return current
 
@@ -154,6 +182,13 @@ def group(db, event):
 def register(db, ident, event):
     kind = lane(db, event)
     state = "quiet" if kind in ("manual", "muted") else "reviewing"
+    if kind=="other" and (event.web_site is not None or event.request_host):
+        import agent_work
+        flow=agent_work.flow(event)
+        if flow:
+            db.execute("INSERT INTO agent_flows VALUES(?,?,?)",(ident,*flow))
+    if kind=="other" and event.web_site is not None:
+        db.execute("INSERT INTO runtime_web VALUES(?,?)",(ident,event.web_site))
     db.execute("INSERT INTO routing VALUES(?,?,?,?,?,?)",
                (ident, event.scope, kind, state, event.at, event.at + TTL))
     db.execute("UPDATE incidents SET status=? WHERE id=?", (state, ident))
@@ -190,9 +225,38 @@ def fallback(db, ident, old):
     return transition(db, ident, old, "question", "pending")
 
 
+def web_batch(db,app,first):
+    # Different IPs and repeated attempts are not independent sites.
+    return db.execute("""SELECT count(DISTINCT w.site) FROM incidents i JOIN runtime_web w USING(id)
+        WHERE i.app=? AND i.first BETWEEN ? AND ? AND w.site!=''""",
+        (app,first-2,first+2)).fetchone()[0]>=3
+
+
+def settle_web(db,now):
+    # A batch may span two log scans. Settle in the same transaction as expiry.
+    for ident,app,first in db.execute("""SELECT i.id,i.app,i.first FROM incidents i
+            JOIN decisions d USING(id) JOIN routing q USING(id)
+            WHERE d.outcome='web_wait' AND q.state='observing'""").fetchall():
+        quiet=web_batch(db,app,first)
+        if not quiet and now<first+4:
+            continue
+        db.execute("UPDATE decisions SET outcome=?,changed=? WHERE id=?",
+                   ("web_batch" if quiet else "notify",now,ident))
+        db.execute("UPDATE routing SET state=?,changed=? WHERE id=?",
+                   ("quiet" if quiet else "ask",now,ident))
+        if quiet:
+            db.execute("UPDATE reviews SET dm='quiet' WHERE id=?",(ident,))
+            db.execute("UPDATE incidents SET status='quiet' WHERE id=?",(ident,))
+
+
 def expire(db):
     now = time.time()
     with spool.transaction(db):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='task_links'").fetchone():
+            db.execute("DELETE FROM task_links WHERE id NOT IN (SELECT id FROM incidents)")
+        db.execute("DELETE FROM agent_flows WHERE id NOT IN (SELECT id FROM incidents)")
+        db.execute("DELETE FROM runtime_web WHERE id NOT IN (SELECT id FROM incidents)")
+        settle_web(db,now)
         db.execute("DELETE FROM decisions WHERE id NOT IN (SELECT id FROM incidents)")
         db.execute("DELETE FROM service_latency WHERE id NOT IN (SELECT id FROM decisions)")
         db.execute("DELETE FROM service_queue WHERE id NOT IN (SELECT id FROM decisions)")
@@ -214,9 +278,14 @@ def expire(db):
                       AND answer_deadline<=?""", (now,))
         # A stalled model, interrupted send, or stopped coordinator must not
         # indefinitely hide a new incident. Never replay stale questions.
+        # Keep the normal 12s coordinator deadline except for the bounded restart gap.
+        resume=0
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='restart_guard'").fetchone():
+            resume=db.execute("SELECT resume FROM restart_guard WHERE id=1").fetchone()[0]
+        candidate_cutoff=now-(55 if now<resume+5 else 12)
         for ident, first in db.execute("""SELECT id,first FROM routing JOIN incidents USING(id)
                 WHERE (state='reviewing' AND first<=?) OR (state='ask' AND first<=?) OR (state='sending' AND changed<=?)
-                   OR (state='candidate' AND changed<=?)""", (now-WAIT, now-spool.BACKFILL, now-30, now-12)).fetchall():
+                   OR (state='candidate' AND changed<=?)""", (now-WAIT, now-spool.BACKFILL, now-30, candidate_cutoff)).fetchall():
             fresh = first > now-spool.BACKFILL
             if fresh and db.execute("SELECT state FROM routing WHERE id=?", (ident,)).fetchone()[0] != "sending":
                 db.execute("UPDATE routing SET state='ask',changed=? WHERE id=?", (now,ident))
@@ -275,6 +344,13 @@ def command(db, args):
              **({k:row[k] for k in ("category","target","allows","blocks","apple")}
                 if answer == "investigate" else {}))
         return
+    decision=db.execute("SELECT outcome FROM decisions WHERE id=?",(row["id"],)).fetchone()
+    if decision:
+        row["outcome"]=decision[0]
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='task_links'").fetchone():
+        task=db.execute("SELECT agent,task,retry FROM task_links WHERE id=?",(row["id"],)).fetchone()
+        if task:
+            row["work"]=dict(task)
     if args.names:
         import review
         import notice

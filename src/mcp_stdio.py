@@ -84,7 +84,7 @@ def serve(details=False):
                 version=params["protocolVersion"]
                 reply["result"]={"protocolVersion":version if version in VERSIONS else VERSIONS[0],
                                  "capabilities":{"tools":{"listChanged":False}},
-                                 "serverInfo":{"name":"luluctl","version":"0.16.0"}}
+                                 "serverInfo":{"name":"luluctl","version":"0.16.1"}}
                 phase="waiting"
             elif method=="ping":
                 reply["result"]={}

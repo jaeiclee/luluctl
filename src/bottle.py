@@ -128,7 +128,7 @@ def binary(path):
     return path
 
 
-def verify(keg,paths,metadata):
+def verify(keg,paths,metadata,*,resources=()):
     name=keg.parent.name
     expected=metadata["stable_version"]
     if metadata.get("revision"):
@@ -145,6 +145,9 @@ def verify(keg,paths,metadata):
     else:
         raise Problem("bottle_checksum")
     wanted={}
+    for p in resources:
+        require(p.is_relative_to(keg) and p.resolve(strict=True)==p,"invalid_resource")
+        wanted[str(p.relative_to(CELLAR))]=(p,False)
     for p in paths:
         require(p.is_relative_to(keg) and p.resolve(strict=True)==p,"invalid_target")
         exe=binary(p)
@@ -176,6 +179,7 @@ def verify(keg,paths,metadata):
                                           capture_output=True,timeout=5)
                     require(detail.returncode==0 and b"Signature=adhoc" in detail.stderr.splitlines(),
                             "signing_identity_changed")
+            if is_exe or dest in resources:
                 results[dest]=hashlib.sha256(ref).hexdigest()
             if not wanted:
                 break

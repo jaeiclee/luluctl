@@ -65,14 +65,14 @@ def card(row, info, key, test=False, report=None, offer=None):
         lines.append(f"이전 승인 범위에 포함된 연결입니다. {deadline}까지 누르면 새 자동 차단 한 건만 비활성화하고 LuLu를 한 번 재시작합니다. 잠시 필터링이 중단될 수 있습니다.")
         controls.insert(0,button("restore","기존 허용 복구"))
     elif not test and not info.get("locked"):
-        if info.get("adhoc"):
-            lines.append("이 실행 파일은 임시 서명이라 배포자를 확인할 수 없습니다. Slack 허용은 잠겨 있습니다.")
+        if info.get("adhoc") or (info.get("context") or {}).get("signature")=="adhoc":
+            lines.append("배포자를 확인할 수 없어 Slack에서 허용할 수 없습니다. 응답할 필요는 없습니다.")
         elif row.get("target")=="other" and info["targets"] and info["targets"][0][0].startswith("공인 IP"):
             lines.append("첫 IP와 일치하는 허용 대상을 확인하지 못했습니다. 작업이 멈췄다면 한 번 더 시도하세요. 조건이 맞으면 이 메시지에 허용 버튼이 생깁니다.")
         elif info.get("verified"):
             lines.append("직접 설정한 차단입니다. 기존 규칙은 Slack에서 변경할 수 없습니다.")
         else:
-            lines.append("Slack 허용 대상이 아닙니다. CLI에서 사건 번호로 자세한 정보를 확인하세요.")
+            lines.append("허용할 앱과 주소를 함께 확인하지 못했습니다. 응답하지 않아도 규칙은 그대로입니다.")
     controls.append(button("dismiss","이번만 닫기"))
     blocks = [dict(type="header",text=dict(type="plain_text",text=heading)),
               block_text("\n".join(lines)),dict(type="actions",elements=controls)]
@@ -119,7 +119,7 @@ def preview(db,cfg,row):
     import events
     import recovery
     locked = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='repairs'").fetchone() and db.execute(
-        "SELECT 1 FROM repairs WHERE state IN ('failed','blocked_again')").fetchone()
+        "SELECT 1 FROM repairs WHERE state='failed'").fetchone()
     try:
         raw=events.snapshot(min(120,max(5,int(time.time()-row["first"])+5)))
     except (OSError,Problem):
@@ -163,6 +163,10 @@ def post(db,cfg,ident,api,owner,report=None,*,key=None):
     key = key or secrets.token_hex(16)
     if not re.fullmatch("[0-9a-f]{32}",key):
         raise Problem("invalid_key")
+    if not test and not offer and cfg.get("decision") and not info.get("locked"):
+        import job_cards
+        if job_cards.merge(db,cfg,row,info,key,api,owner):
+            return
     result = api.chat_postMessage(channel=dm,unfurl_links=False,unfurl_media=False,
                                   **card(row,info,key,test,report,offer))
     if not (result.get("ok") and result.get("channel")==dm and
@@ -238,7 +242,8 @@ def show_on_mac(row):
     lines.extend(["","LuLu 메뉴에서 Rules를 열고 이 앱을 검색하세요.",
                   "앱과 대상 주소, 포트가 일치하는 규칙을 확인하세요. 전체 앱 허용은 필요하지 않습니다.",
                   "방화벽 설정은 변경하지 않았습니다."])
-    binary=Path.home()/"Applications/luluctl.app/Contents/MacOS/luluctl"
+    import installation
+    binary=installation.bundle()/"Contents/MacOS/luluctl"
     with selectors.DefaultSelector() as sel:
         proc=subprocess.Popen([str(binary),"_inspect"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL,text=True,start_new_session=True)
@@ -349,6 +354,10 @@ def respond(db,cfg,item,api,owner):
             else:
                 answer="expired"
         db.execute("UPDATE buttons SET decision=? WHERE key=?",(answer,key))
+    if not test and answer in ("keep","dismiss","expired"):
+        import job_cards
+        if job_cards.answered(db,cfg,api,record):
+            return
     if answer=="cooling":
         wait=recovery.restart_wait(db,time.time())
         info,offer=preview(db,cfg,row)
@@ -521,6 +530,9 @@ def refresh(db,cfg,data,api,owner):
         return
     info,offer=preview(db,cfg,row)
     with message_lock():
+        if db.execute("""SELECT 1 FROM buttons b JOIN buttons peer ON b.ts=peer.ts AND b.owner=peer.owner
+                      WHERE b.incident=? AND b.incident!=peer.incident""",(ident,)).fetchone():
+            return
         current=db.execute("""SELECT b.ts,o.proof,o.deadline FROM buttons b
              JOIN routing q ON q.id=b.incident JOIN reviews r ON r.id=b.incident
              LEFT JOIN owner_requests o ON o.incident=b.incident
@@ -550,7 +562,8 @@ def recheck(db,cfg,ident,api,owner):
             JOIN reviews r ON r.id=q.id LEFT JOIN owner_requests o ON o.incident=q.id
             WHERE q.id=? AND q.state='question' AND q.answer_deadline>? AND r.dm='sent'
             AND r.policy=? AND b.owner=? AND b.decision IS NULL AND b.updated=0
-            AND b.expires>? AND o.incident IS NULL""",
+            AND b.expires>? AND o.incident IS NULL
+            AND NOT EXISTS (SELECT 1 FROM buttons peer WHERE peer.ts=b.ts AND peer.owner=b.owner AND peer.incident!=b.incident)""",
             (ident,time.time(),triage.fingerprint(cfg),digest(cfg["dm"]+":"+owner),time.time())).fetchone()
     row=routing.lookup(db,ident)
     age=time.time()-row["first"]

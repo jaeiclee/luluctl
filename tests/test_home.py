@@ -100,12 +100,12 @@ class Home(unittest.TestCase):
 
 
 class Provider(unittest.TestCase):
-    def test_one_second_budget(self):
+    def test_helper_includes_setup_and_two_independent_transport_budgets(self):
         cfg=dict(host="local-model",model="auto")
         with patch("subprocess.run",side_effect=decision.subprocess.TimeoutExpired([],1)) as run:
             with self.assertRaises(Problem):
                 decision.isolated(cfg,("unknown",False,"other","unknown"),lambda x:None)
-            self.assertEqual(run.call_args.kwargs["timeout"],1)
+            self.assertEqual(run.call_args.kwargs["timeout"],2+2*decision.preferences.read()["timeout_ms"]/1000)
 
     def test_byok_only_and_closed_facts(self):
         body=dict(provider="OpenAI",model=byok.MODEL,usage=dict(is_byok=True),

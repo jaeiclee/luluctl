@@ -186,6 +186,23 @@ print(writer['sha'](writer['render'](raw,json.load(sys.stdin))))"""
                 slack_route.handle(cfg,dict(body,channel=dict(id="D000000000")))
             receive.assert_called_once()
 
+    def test_writer_independently_bounds_bursts_and_legacy_lock(self):
+        with patch.object(rule_writer,"BASE",self.home),patch.object(rule_writer,"safe"):
+            with self.assertRaises(ValueError):
+                rule_writer.restart_window(100,159)
+            self.assertEqual(rule_writer.restart_window(100,160),[])
+            path=self.home/"restart-window"
+            path.write_text("[100,111,122]")
+            with self.assertRaises(ValueError):
+                rule_writer.restart_window(122,159)
+            self.assertEqual(rule_writer.restart_window(122,160),[111,122])
+            path.write_text("[150]")
+            with self.assertRaises(ValueError):
+                rule_writer.restart_window(150,159)
+            self.assertEqual(rule_writer.restart_window(150,160),[150])
+            with self.assertRaises(ValueError):
+                rule_writer.restart_window(155,160)
+
     def test_helper_protocol_atomic_commit_and_duplicate_guard(self):
         # Simulate only platform checks. Keep the real lock, job, backup and replace.
         from types import SimpleNamespace

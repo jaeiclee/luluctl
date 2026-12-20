@@ -1,8 +1,7 @@
 """Offline checklist. Never probe the network or print credential values."""
 import importlib.util
 import os
-from pathlib import Path
-import sys
+import installation
 
 from common import emit
 import permissions
@@ -11,7 +10,7 @@ import triage
 
 def show():
     cfg=triage.settings()
-    installed=Path(sys.argv[0]).absolute()==Path.home()/"Applications/luluctl.app/Contents/Resources/cli.pyz"
+    installed=installation.installed()
     try:
         ready=installed and permissions.PROGRAM.read_bytes()==permissions.source()
     except OSError:
